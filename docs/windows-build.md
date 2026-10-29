@@ -218,3 +218,31 @@ scripts\windows\promote-release.ps1 -Tag v0.2.0-win.1 `
 ```
 
 Dry run first: it prints the tag, title, asset renames and body change and writes nothing.
+
+### Tracking upstream
+
+This checkout is a port on top of `tuxKOH/ninfer-v100xN`, so upstream moves independently.
+`build-windows.yml` also takes a `publish` input (`true`/`false`): `false` runs the whole build and
+package path and skips `Publish release`. That is the compile gate, not a release.
+
+`.github/workflows/track-upstream.yml` runs daily at 01:00 UTC and on dispatch:
+
+1. fetch `upstream/master`; if it is already an ancestor of the default branch, stop;
+2. otherwise merge it into `sync/upstream-<sha7>`;
+3. **clean merge** → push the branch, open a pull request, and dispatch `build-windows` on that
+   branch with `publish=false`. Green PR means the merge applied *and* the media tree still
+   compiles on `windows-2022`; nothing else is proven, and a real release still goes through
+   `test-` on the cards;
+4. **conflict** → push nothing, open an issue with the conflicting file list and the local rebase
+   recipe. Conflict resolution stays manual on purpose; a bot that guesses at a 246-line
+   `CMakeLists.txt` conflict is worse than a bot that asks.
+
+It is idempotent per upstream commit: an open pull request for the branch, or an open issue whose
+body carries `<!-- upstream-sync-sha: ... -->` for that commit, both stop a second run from
+duplicating work. Pull-request creation needs **Settings → Actions → General → Workflow
+permissions → Allow GitHub Actions to create and approve pull requests**; without it the job opens
+an issue naming that setting instead of failing silently.
+
+Two GitHub-side constraints: scheduled workflows stay disabled on a fork until Actions is enabled
+once, and the schedule stops itself after 60 days without repository activity.
+

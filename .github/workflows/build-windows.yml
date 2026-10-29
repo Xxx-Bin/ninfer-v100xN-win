@@ -19,6 +19,17 @@ on:
         description: "Prefix for a test release (empty = real release)"
         required: false
         default: "test-"
+      publish:
+        description: "Publish the release. false = compile and package only (upstream sync PRs)"
+        # A `choice` rather than a `boolean` on purpose: the value reaches the steps as the string
+        # "true"/"false" whatever the caller is (web UI, gh, or track-upstream.yml), so the same
+        # `env.PUBLISH == 'true'` comparison works everywhere without the boolean-input coercion
+        # rules of the dispatch event.
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
 
 permissions:
   contents: write
@@ -95,6 +106,7 @@ jobs:
         env:
           IN_TAG: ${{ inputs.tag }}
           IN_PREFIX: ${{ inputs.prefix }}
+          IN_PUBLISH: ${{ inputs.publish }}
         run: |
           $baseTag = $env:IN_TAG
           $prefix = $env:IN_PREFIX
@@ -103,10 +115,12 @@ jobs:
           $titlePrefix = if ($prefix) { "[TEST] " } else { "" }
           $title = "${titlePrefix}NInfer V100X2 $baseTag (Windows x64, 2x V100, CUDA 12.8, sm_70, media enabled)"
           $isTest = if ($prefix) { "true" } else { "false" }
+          $publish = if ($env:IN_PUBLISH) { $env:IN_PUBLISH } else { "true" }
           "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
           "RELEASE_TITLE=$title" >> $env:GITHUB_ENV
           "IS_TEST=$isTest" >> $env:GITHUB_ENV
-          Write-Output "tag=$releaseTag title=$title test=$isTest"
+          "PUBLISH=$publish" >> $env:GITHUB_ENV
+          Write-Output "tag=$releaseTag title=$title test=$isTest publish=$publish"
 
       - name: Package release archive
         shell: pwsh
@@ -182,6 +196,7 @@ jobs:
       # create a ref whose commit touches `.github/workflows/*` without the `workflows` scope,
       # which the `permissions:` block cannot grant.
       - name: Publish release
+        if: env.PUBLISH == 'true'
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
