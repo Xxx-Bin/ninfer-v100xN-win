@@ -36,7 +36,10 @@ rem Each nvcc process can hold several GB while expanding CUTLASS templates. On 
 rem machine the parallel set can push cicc.exe into an out-of-memory crash, which surfaces as a
 rem failed CUDA object with a crash dump in build-win-tmp. Lower the cap with, for example,
 rem   set NINFER_BUILD_JOBS=4
-if not defined NINFER_BUILD_JOBS set "NINFER_BUILD_JOBS=8"
+rem v0.3.0 raised the expansion cost: at 8 on a 32 GB host, cicc died with 0xC0000409 on
+rem ops/linear_add/nvfp4/nvfp4_linear_add_decode.cu while that same object built fine at -j 1.
+rem The default is 6, which completes the tree on that host; raise it only after watching memory.
+if not defined NINFER_BUILD_JOBS set "NINFER_BUILD_JOBS=6"
 
 rem The media-enabled tree is configured into build-win-media by configure-media.cmd; point the
 rem build at it with NINFER_BUILD_DIR instead of hard-coding a second script.
