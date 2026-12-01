@@ -17,6 +17,24 @@ benchmark-report, and external protocol behavior. Repository verification princi
 
 ## Organization
 
+`ninfer_tokenizer_control_test` is a self-contained CPU regression for #6. It interrupts live
+repetitive BPE work with both cancellation and deadlines, exercises `prepare`, retrieval-query,
+`count_tokens` and the processor's text encoder, and checks unchanged successful token IDs.
+`ninfer_responses_schema_test` includes DSH's cache/reasoning hints, raw reasoning replay and SSE
+Item lifecycle alongside the existing tools, continuation and capability-rejection contracts.
+
+`ninfer_nvfp4_volta_batch_test` checks TP2 dense batch projections and paired SwiGLU against
+independent FP64 oracles, covering T=9..64 tile boundaries and normal/fast scale profiles.
+`ninfer_nvfp4_row_add_sm70_test` checks the contraction/packet/sum/norm path through T=64,
+including changing-input Graph replay, guards and exact composition at its BF16 boundaries.
+The opt-in `ninfer_qwen3_8_27b_v100x2_real_test --mtp-batches` mode checks real QUASAR MTP4
+C2/C4/C8, normal and long/fast, greedy and mixed sampling, with complete Graph/eager output IDs
+and speculative counters. It also requires the requested full batch to have executed.
+`ninfer_gdn_tp4_decode_test` additionally covers prepacked TP4 normal/fast projection at
+T=1/2/4/5/6/8 and masked record/convolution at T>=2. Its FP64 oracle applies the record
+interface's observable BF16 projection boundary; exact composed-route, read-only state,
+record/history and masked-zero checks supplement that oracle. It requires four CUDA devices.
+
 SM70 NVFP4 input checks use independent host QPN encoding and FP64 logical projection oracles
 at TP1/TP2 shapes, including QPN/wide-CUTLASS boundaries and graph replay. Run
 `ctest -R '^ninfer_nvfp4_(input_sm70|gdn_.*)_test$'` for projection, snapshot-state, masked
@@ -295,13 +313,22 @@ The prefix gate checks checkpoint, append, partial-stop and exact-frontier repla
 an exact stop-vs-budget truncation control. It also checks exact-hit single-output termination,
 subsequent replay/suffix restoration and B=2 mixed-sampling MTP checkpoint isolation.
 Cold re-prefill can change BF16 grouping; its
-first differing choice is checked separately against fresh target logits. DFlash does not
-use the MTP-only peer-egress diagnostic and is unavailable at TP4.
+first differing choice is checked separately against fresh target logits. The peer-egress
+diagnostic applies to MTP. For QUASAR TP4 DFlash2, select `NINFER_V100X2_SPEC=dflash`
+with `NINFER_TEST_TP=4` and use the real gate for Graph/eager comparison.
 
 ```bash
 NINFER_V100X2_ARTIFACT=/Models/ninfer-V100X2/quasar-v3/qwen3_8_27b_nvfp4.ninfer \
 NINFER_TEST_MTP_DRAFTS=4 \
   ctest --test-dir build-v100-tp4 -R 'v100x2_(real|prefix_real)' --output-on-failure
+```
+
+Run the opt-in TP2 dynamic RAM-KV gate with two over-window requests, adaptive MTP4,
+and exact Graph/eager committed IDs and speculative counters:
+
+```bash
+NINFER_V100X2_ARTIFACT=/path/to/quasar.ninfer NINFER_TEST_MTP_DRAFTS=4 \
+  build-v100/tests/ninfer_qwen3_8_27b_v100x2_real_test --ram-kv-batches
 ```
 
 The capability-evaluation coordinator has its own environment and unittest entry point:
@@ -392,6 +419,7 @@ on either GPU, while GPU Vision remains primary-rank-only. `ninfer_qwen3_6_27b_p
 accepts `NINFER_TEST_CPU_VISION=1` and `NINFER_TEST_LONG_ATTENTION=1` alongside the existing TP2
 and MTP4 settings to exercise real cross-chunk media, continuation, edited media and MTP state.
 `ninfer_vision_long_real_test` accepts `--cpu`, `--image`, `--eager`, `--prompt-tokens N` and
-`--output-tokens N`; set the exact `NINFER_QUASAR_ARTIFACT` path. Its default is 85,000 occupied
+`--output-tokens N`. Use `--fast-decode` to enable the experimental profile and
+`--tp 4 --no-long-attention` for TP4 Vision. Set the exact `NINFER_QUASAR_ARTIFACT` path. Its default is 85,000 occupied
 text tokens with GPU Vision enabled, long attention and MTP4; it prints JSON wall timing,
 acceptance, memory and committed IDs. These checks are not GPQA or proof of checkpoint quality.

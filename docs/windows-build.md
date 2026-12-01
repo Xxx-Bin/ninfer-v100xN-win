@@ -48,7 +48,8 @@ cmake -S . -B build-win -G Ninja ^
 ```
 
 `NINFER_STUB_MEDIA=ON` removes the FFmpeg and libcurl dependencies: image and video input throw at
-runtime instead of decoding, and libcurl URL acquisition throws as well. That keeps the whole
+runtime instead of decoding, libcurl URL acquisition throws as well, and external Vision cannot be
+configured at all. That keeps the whole
 product link graph buildable without a media toolchain. `-DFETCHCONTENT_SOURCE_DIR_CUTLASS` points
 CUTLASS at a pre-cloned checkout; without it, configure clones CUTLASS over the network.
 
@@ -98,6 +99,7 @@ decision, not a build one.
 | utf8proc | `UTF8PROC_STATIC=1`, otherwise the vendored header declares `dllimport` and the definition is rejected with C2491. |
 | BLAS | Optional. When `find_package(BLAS)` misses, `src/ops/host/sgemm_fallback.cpp` provides `sgemm_` for the CPU vision tower. It is single threaded: correctness is unaffected, CPU vision time is worse than with a tuned BLAS. |
 | Media | `decode_stub_win.cpp` / `acquire_stub_win.cpp` under `NINFER_STUB_MEDIA`. |
+| External Vision | `external_vision_stub.cpp` under `NINFER_STUB_MEDIA`; `serve/external_vision.cpp` includes `<curl/curl.h>` unconditionally, so the stub keeps `external_vision_endpoint`/`describe_image` in the serving link graph. An empty `--vision-api-base-url` still returns an empty endpoint, which is the "external Vision disabled" signal `GenerationService` tests; setting the flag in a stub build fails at startup rather than silently degrading. |
 | Source charset | `/utf-8` for every language, not only tests. MSVC reads sources as the ANSI code page, which spams C4819 and, in `gqa_attention_volta_splitd.cu`, turns a Chinese comment line into invalid tokens ("expected an expression"). All 717 sources under `src`/`include`/`apps` verify as UTF-8. |
 | NVTX v3 | `<cstdlib>` before `nvtx3/nvToolsExt.h` in `core/nvtx.h` and `core/nvtx_range.h`; the v3 init path calls `_wgetenv`, which MSVC declares in `<cstdlib>`. Without it, `ops/wrapper/sparse_moe.cpp` fails with C3861. |
 | `M_LOG2E` | The MSVC CRT only declares it under `_USE_MATH_DEFINES`; `gqa_attention_volta_splitd.cu` defines the same value itself. |

@@ -1,6 +1,19 @@
-# NInfer V100X2
+# ninfer-v100xN
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Windows 构建](docs/windows-build.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
+
+## v0.3.0 · QUASAR 四卡解码和启动器
+
+四张 NVLink V100-SXM2 16 GB 运行 QUASAR MTP4，无思考代码的 2K / 85K 单流实测
+**409.78 / 326.23 tok/s**。8K 输入八路同时解码的稳态总吞吐为
+**1,596.96 / 1,598.35 tok/s**，同机 1Cat 1.5.4 为 **1,470.78 / 1,483.20 tok/s**。
+两套引擎使用不同的激活和 KV 精度。
+
+![四卡单流 Decode 对照](docs/assets/ninfer-tp4-decode.svg)
+
+本版包含双卡动态 RAM-KV、动态 MTP、外置视觉、WebUI / PyQt / TUI 硬件配置和可选的
+TP2 / TP4 ESP，提供 Linux SM70 预编译包与 Docker 镜像归档。
+[下载](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.0) · [四张单流对照表](docs/performance.md#v030-tp4-single-request-decode-matrix) · [8K/C8 口径](docs/tp4.md#v030-8k-c8-release-check)
 
 **相比 v0.1.0 前的上代解码实现，同一 85K-token 代码任务的已提交 decode 吞吐从 143.46 提升至 198.10 tok/s，约提升 38.1%。**
 两次测评均使用双 V100 16 GB、180K 容量、TP2/MTP4、INT8 KV、CUDA Graphs 和 greedy 采样。
@@ -9,9 +22,7 @@
 
 此前 220 W 主机的四卡 NVLink 在 **85K 输入、QUASAR/MTP4** 下实测 **283.118 / 283.367 committed wall tok/s**，
 均值 **283.242 ± 0.176**，保留 **220 W / 1200 MHz** 限制。借鉴 1Cat 的通信与 Split-D
-机制后，prefill 从约 1743 提高到 **2334.73 tok/s**。同机现有 1Cat 1.5.1 在相同
-85K/MTP4 任务下为 **98.25 / 102.51 tok/s**，
-首字更快；计算/KV 精度与输出不同，不能当作同质量比较。TP4 普通模式、前缀及实际 85K
+机制后，prefill 从约 1743 提高到 **2334.73 tok/s**。TP4 普通模式、前缀及实际 85K
 Graph/eager 状态检查已通过。Split-D 和实验数值路径可能改变输出，当前组合未跑 GPQA，
 另一台 **300 W** 主机现以同一 85K/MTP4 fixture 实测 **322.138 / 322.218 tok/s**，
 均值 **322.178**，prefill **2731.60 tok/s**；这是不同主机与功耗条件下的实测，不能视为纯代码提速。
@@ -21,11 +32,84 @@ Graph/eager 状态检查已通过。Split-D 和实验数值路径可能改变输
 面向 **双卡 Tesla V100-SXM2 16 GB** 的 Qwen3.8-27B 单请求推理，CUDA 12.8 / SM70。
 本机使用 SXM2 转 PCIe，已启用 PCIe P2P，**没有 NVLink**。
 主推 **QUASAR NVFP4 v3**，采用 TP2、INT8 group-64 KV 和 CUDA Graphs。
-默认纯文本启动不加载视觉权重；可开启 TP2 图片/视频，复用同一模型文件。GUI/TUI 均提供默认关闭的视觉开关。
+同一份 QUASAR 文件可在 TP2 和实验性 TP4 上处理图片与视频。GUI/TUI 的视觉和 Fast Decode 开关均默认关闭。
+[视觉验证](docs/tp4.md#quasar-vision)。
 
 维护者个人实际体验是跟 FP8 一档的。作者公布的源模型 GPQA-D 为 90.91%，BF16 为
 91.41%；AIME'26 两者均为 100%。这些是外部源模型成绩，不是本机转换后的质量分数，
 也不代表数学无损。[公开来源、独立对比和限制](docs/model-quality.md)。
+
+## 此前的 xhigh 思考代码解码实测
+
+同一台四卡 NVLink 主机，V100-SXM2 16 GB 每卡限额 300 W，QUASAR NVFP4 单请求。
+两个引擎使用相同的输入 token IDs 和采样参数。
+
+| 路线 | 2K decode（tok/s） | 85K decode（tok/s） |
+|---|---:|---:|
+| NInfer TP2 MTP3 | 132.78 | 99.19 |
+| NInfer TP2 MTP4 | 147.52 | 117.12 |
+| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| NInfer TP4 MTP3 | 193.11 | 142.48 |
+| NInfer TP4 MTP4 | 220.24 | 193.89 |
+| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| NInfer TP4 DSpine / 15（实验性） | 94.00 | 78.40 |
+| 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
+| 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
+| 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
+
+全部样本在思考阶段耗尽 4096 个输出 token。DFlash2 使用 7 个草稿时，
+NInfer 在这组任务的 2K、85K 解码速度分别高 8.0%、31.1%。两套引擎采用不同的 KV 格式和验证算术。
+[接受率与测量方法](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
+
+## v0.2.2 · 单张 16 GB V100 运行 QUASAR
+
+单张 V100-SXM2 16 GB 支持 QUASAR NVFP4 纯文本 MTP4。同一份 85,000-token 代码输入上，
+v0.2.2 发布构建测得冷 prefill **951.5 tok/s**，首字后的已提交 decode **113.8 tok/s**。
+GPU 保留 9,472-token 窗口，从主存检索历史 KV。相同窗口和 prefill chunk 下，较早的开发版测得
+decode **91.0 tok/s**。近似检索和实验数值路径可能改变输出，该 RAM-KV 配置的质量尚未评测。
+[测量结果](docs/performance.md#v022-single-v100-16-gb) · [单卡启动参数](docs/prebuilt.md#single-v100-16-gb)
+
+## v0.2.1：双卡 / 四卡并发与服务修复
+
+QUASAR NVFP4 / MTP4 在 TP2、TP4 使用 packed 批量投影、直接 packet 发布与 sum/norm 融合。
+**完整 2K 代码任务**，每请求输出 512 tokens：
+
+| 路线 | 单并发 | 两并发 | 四并发 | 八并发 |
+|---|---:|---:|---:|---:|
+| 四张 V100 16 GB，NVLink TP4 | 312.1 | 436.6 | 702.0 | **1083.4** |
+| 双张 V100 16 GB，NVLink TP2 | 223.5 | 312.4 | 471.4 | **677.9** |
+| 双张 V100 16 GB，PCIe P2P、无 NVLink | 220.8 | 297.2 | 436.0 | **603.9** |
+
+单位为 executor round 统计的总 committed decode tok/s，排除 prefill；使用 Graph、greedy、
+优化 proposal 的 MTP4，两个数值实验均开启。八并发草稿接受率为四卡 **74.4%**、两种双卡均 **76.4%**。
+两台双卡主机还存在驱动等差别，不能把速度差全归于 NVLink。
+新 2K 输入保留完整代码任务与 assistant prefix；此前 **493.1 / 554.0** 使用截断 raw prefix，
+单独保留为诊断结果，不能把换任务带来的差别算作代码优化收益。
+
+**85K 的 1/2/4/8 并发矩阵**同时报告实际批大小、整组延迟与纯 decode。
+180K 共享 KV 只能同时容纳两个 85K 请求，提交八并发不代表八路一直同时 decode。
+85K 八并发的四卡 NVLink／双卡 NVLink／本机双卡 PCIe 分别为 **317.8／200.3／198.2 tok/s**，
+实际平均 decode batch 均约 **1.23**。
+同机对照已更新为 **1Cat 1.5.2 / QUASAR NVFP4 / MTP4**，
+**2K/85K × 1/2/4/8 并发八项均已实测**。1Cat 使用 FP16 / E4M3-KV，按 HTTP 返回 token IDs 计数；
+与 NInfer 的 BF16 / INT8-G64 及 executor 计时面分列，不能作为同质量胜负。
+2K 八并发共同 decode 窗口中，NInfer TP4 的 executor 采样为 **1160.9 tok/s**，
+1Cat 两轮 SSE 窗口为 **549.96 / 552.96 tok/s**，均值 **551.46**；
+包含 prefill 的整组吞吐分别为 NInfer **444.6**、1Cat **169.02 / 170.49 tok/s**。
+85K 八并发两边都没有覆盖全部请求的共同 decode 窗口。1Cat 加入每请求 128-token prefill cap 后，
+按**活跃 decode 时间段并集**统计为 **92.17 tok/s**，不代表八路同时 decode；整组耗时 **322.04 s**。
+计时窗口、调度与 KV 容量差异见详细方法。
+[完整矩阵、接受率、源码前后对照与方法](docs/performance.md#tp4-concurrent-packed-batch-decode-2026-11-05)。
+
+![完整代码任务并发测量](docs/assets/tp4-concurrency/quasar-concurrency.svg)
+
+四卡新增按 batch 选择的短上下文 attention 和请求隔离的 GDN record/norm 融合。
+独立 FP64 算子检查、C2/C4/C8 普通与长/快模式的 Graph/eager 输出和投机计数、实际 85K 状态与 replay
+检查均通过。归约顺序和草稿接受率可能改变，**未跑新 GPQA**；长注意力和快速解码仍默认关闭。
+这些改动包含在 v0.2.1 源码、Linux SM70 预编译包与可加载的 Docker 镜像附件中。
+
+同时修复分词期间的超时/取消（#6），以及 DSH Responses 的 `prompt_cache_key`
+和思考选项兼容（#4）。
 
 ## v0.2.0：四卡 TP4、模型热卸载与 Docker 成品
 
@@ -76,7 +160,7 @@ Responses 可用 `reasoning: {"effort": "high"}`，按当前 Qwen 模板映射�
 七档入参均通过实际端口的流式/非流式检查。[接口说明](docs/serving.md)。
 Release 记录更新日志及 85K 输入的性能变化；除源码外，按版本附带已验证的预编译包和镜像。
 
-## QUASAR NVFP4 最新测评 · 2026-10-19
+## QUASAR NVFP4 单请求测评 · 2026-10-19
 
 已完成 **80 次速度测量**，覆盖四种文本任务、原生短输入至 **85,000 实际输入 tokens**，
 使用下方两份 GUI 保存配置。两份均为 TP2、优化草稿头 **MTP4**、完整 INT8 group-64 KV、
@@ -211,7 +295,8 @@ env LD_LIBRARY_PATH="$PWD/build/_deps/install/lib:/usr/local/cuda-12.8/lib64${LD
 ```
 
 DFlash7 改成容量 98304、chunk 1024、`--spec dflash --draft-tokens 7`，去掉
-`--lm-head-draft`。输出上限仍受剩余上下文限制。
+`--lm-head-draft`。QUASAR 支持 TP2 和实验性 TP4。两者均可开启默认关闭的长注意力和
+快速解码选项，选项会影响输出和草稿接受率。输出上限受剩余上下文限制。
 CLI 用 `build-v100/apps/ninfer`，相同推理参数加 `--prompt TEXT --max-new N`。
 多卡主机可用 `--tp 2 --devices 4,6` 选其中两张；设置
 `CUDA_VISIBLE_DEVICES=4,6` 后设备会重编号，此时填 `0,1`。

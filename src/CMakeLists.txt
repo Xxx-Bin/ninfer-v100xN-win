@@ -106,6 +106,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/prepare_ragged_prefix.cu
   ops/launcher/prepare_masked_block.cu
   ops/launcher/residual_add.cu
+  ops/launcher/residual_projection.cu
   ops/launcher/rmsnorm.cu
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
@@ -308,6 +309,7 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
     ops/linear/fp8/fp8_cutlass_sm70.cu
     ops/linear/fp8/fp8_prepack_sm70.cu
     ops/linear/nvfp4/nvfp4_volta_qpn_gemm.cu
+    ops/linear/nvfp4/nvfp4_volta_batch.cu
     ops/linear/nvfp4/nvfp4_volta_mma_gemm.cu
     ops/linear/nvfp4/nvfp4_cutlass_sm70.cu
     ops/linear/nvfp4/nvfp4_prepack_sm70.cu
@@ -449,6 +451,13 @@ add_library(ninfer::engine ALIAS ninfer_engine)
 
 if(NINFER_BUILD_SERVE)
   # HTTP protocol/product adapter. No serving header is part of the public API.
+  if(NINFER_STUB_MEDIA)
+    # external_vision.cpp includes <curl/curl.h> unconditionally. A stub-media port keeps the same
+    # two symbols and throws at runtime instead of pulling libcurl into the serving link graph.
+    set(NINFER_SERVE_VISION_SOURCE serve/external_vision_stub.cpp)
+  else()
+    set(NINFER_SERVE_VISION_SOURCE serve/external_vision.cpp)
+  endif()
   add_library(ninfer_serve STATIC
     serve/openai_schema.cpp
     serve/responses_schema.cpp
@@ -458,6 +467,7 @@ if(NINFER_BUILD_SERVE)
     serve/translate.cpp
     serve/console_log.cpp
     serve/generation_service.cpp
+    ${NINFER_SERVE_VISION_SOURCE}
     serve/request_log.cpp
     serve/http_server.cpp
     serve/responses_http.cpp
@@ -468,4 +478,7 @@ if(NINFER_BUILD_SERVE)
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
     PRIVATE ninfer_media_acquire ${NINFER_CUDART_TARGET} ${CMAKE_DL_LIBS})
+  if(NOT NINFER_STUB_MEDIA)
+    target_link_libraries(ninfer_serve PRIVATE ${NINFER_CURL_TARGET})
+  endif()
 endif()

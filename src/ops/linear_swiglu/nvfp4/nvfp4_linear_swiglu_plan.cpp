@@ -130,6 +130,9 @@ std::size_t qpn_split_workspace_bytes(std::int32_t tokens) {
 
 template <class Geometry>
 std::size_t cutlass_route_workspace_bytes(std::int32_t tokens) {
+    if constexpr (std::is_same_v<Geometry, Nvfp4MlpGateUpGeometry>) {
+        return nvfp4_cutlass_sm70_full_swiglu_workspace_bytes(tokens);
+    }
     const std::size_t projected = static_cast<std::size_t>(
         Geometry::kOutputRows) * tokens * sizeof(float);
     return projected + nvfp4_cutlass_sm70_workspace_bytes(
@@ -164,8 +167,8 @@ std::size_t capacity_bytes_impl(LinearPolicy policy, std::int32_t min_tokens,
             maximum = qpn_split_workspace_bytes<Geometry>(1);
         }
 #endif
-        // On Volta all A16 widths use dequantize+CUTLASS. Other builds use the fused kernel at
-        // small widths and the materialized baseline for wider calls.
+        // Capacity covers both the portable materialization path and the prepacked QPN
+        // paths. The latter reuse this arena for their packed activation supply.
         const Nvfp4LinearSwiGluRoute route = resolve_route(policy, max_tokens);
         if (route == Nvfp4LinearSwiGluRoute::LinearW4A4Post) {
             return baseline_workspace_bytes<Geometry>(policy, max_tokens);
@@ -243,13 +246,18 @@ void launch_tma(const std::uint8_t* activation_codes, const std::uint8_t* activa
     }
 }
 
-// The one route body, parameterized on Geometry. `workspace` is nullable (see
-// nvfp4_linear_swiglu_plan.h): the A16 routes never touch it; a W4A4-family route with a null
-// workspace throws, matching ops::linear's own nvfp4_dispatch guard.
+// The one route body, parameterized on Geometry. Packed batch and split-QPN A16
+// paths use caller-owned scratch; their arena scopes also remain valid during Graph capture.
 template <class Geometry>
 void dispatch_impl(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena* workspace, cudaStream_t stream) {
 #ifdef NINFER_VOLTA_BUILD
+    if (workspace && policy == LinearPolicy::A16Only &&
+        weight.layout == QuantLayout::VoltaQpnPrepacked &&
+        nvfp4_volta_batch_supported(weight.n, weight.k, x.ne[1])) {
+        nvfp4_linear_swiglu_batch_launch(x, weight, out, *workspace, stream);
+        return;
+    }
     if (workspace && policy == LinearPolicy::A16Only && x.ne[1] == 1 &&
         nvfp4_linear_swiglu_qpn_split_supported(weight.n, weight.k, x.ne[1])) {
         auto scope = workspace->scope();
@@ -287,6 +295,10 @@ void dispatch_impl(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
             throw std::invalid_argument("nvfp4 linear_swiglu CUTLASS requires caller workspace");
         }
         auto scope = workspace->scope();
+        if constexpr (std::is_same_v<Geometry, Nvfp4MlpGateUpGeometry>) {
+            nvfp4_cutlass_sm70_full_swiglu_launch(x, weight, out, *workspace, stream);
+            return;
+        }
         // Keep both dot products in FP32 until the fused nonlinearity and final BF16 store.
         Tensor projected = workspace->alloc(DType::FP32, {Geometry::kOutputRows, x.ne[1]}, 256);
         nvfp4_cutlass_sm70_fp32_launch(x, weight, projected, *workspace, stream);
@@ -346,11 +358,16 @@ std::size_t nvfp4_linear_swiglu_shard_workspace_capacity_bytes(LinearPolicy poli
 #ifdef NINFER_VOLTA_BUILD
     if (tp == 4 && policy == LinearPolicy::A16Only && min_tokens > 0 && max_tokens >= min_tokens) {
         using Geometry = Nvfp4MlpGateUpTp4ColumnGeometry;
+        // The capacity interval can cross the batch domain even when its upper
+        // endpoint selects CUTLASS. Both routes reuse the same caller-owned arena.
+        const auto batch = min_tokens <= 64 && max_tokens >= 9
+            ? nvfp4_volta_batch_workspace_bytes(Geometry::kOutputRows, Geometry::kInputRows,
+                                                std::min(max_tokens, 64)) : 0;
         if (nvfp4_linear_swiglu_qpn_split_supported(
                 Geometry::kOutputRows, Geometry::kInputRows, max_tokens)) {
-            return qpn_split_workspace_bytes<Geometry>(max_tokens);
+            return std::max(batch, qpn_split_workspace_bytes<Geometry>(max_tokens));
         }
-        return cutlass_route_workspace_bytes<Geometry>(max_tokens);
+        return std::max(batch, cutlass_route_workspace_bytes<Geometry>(max_tokens));
     }
 #endif
     if (tp != 2) { throw std::invalid_argument("nvfp4 linear_swiglu: unsupported TP profile"); }
@@ -370,6 +387,11 @@ void nvfp4_linear_swiglu_dispatch_shard(const Tensor& x, const Weight& weight, T
     if (weight.n == 8704 && weight.k == 5120) {
         if (policy != LinearPolicy::A16Only || workspace == nullptr) {
             throw std::invalid_argument("nvfp4 TP4 linear_swiglu requires A16 and workspace");
+        }
+        if (weight.layout == QuantLayout::VoltaQpnPrepacked &&
+            nvfp4_volta_batch_supported(weight.n, weight.k, x.ne[1])) {
+            nvfp4_linear_swiglu_batch_launch(x, weight, out, *workspace, stream);
+            return;
         }
         auto scope = workspace->scope();
         if (nvfp4_linear_swiglu_qpn_split_supported(weight.n, weight.k, x.ne[1])) {

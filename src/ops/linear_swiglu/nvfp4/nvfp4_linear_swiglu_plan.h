@@ -23,6 +23,8 @@ void nvfp4_linear_swiglu_w4a4_launch(const Tensor& x, const Weight& weight, Tens
                                      WorkspaceArena& workspace, cudaStream_t stream);
 
 #ifdef NINFER_VOLTA_BUILD
+void nvfp4_linear_swiglu_batch_launch(const Tensor& x, const Weight& weight, Tensor& out,
+                                      WorkspaceArena& workspace, cudaStream_t stream);
 void nvfp4_linear_swiglu_volta_qpn_launch(const Tensor& x, const Weight& weight, Tensor& out,
                                           cudaStream_t stream);
 [[nodiscard]] bool nvfp4_linear_swiglu_volta_qpn_supported(std::int32_t k, std::int32_t t) noexcept;
@@ -61,5 +63,12 @@ void nvfp4_linear_swiglu_w4a4_launch_shard(const Tensor& x, const Weight& weight
 void nvfp4_linear_swiglu_dispatch_shard(const Tensor& x, const Weight& weight, Tensor& out,
                                         LinearPolicy policy, WorkspaceArena* workspace,
                                         cudaStream_t stream);
+
+#ifdef NINFER_VOLTA_BUILD
+void nvfp4_swiglu_tp4_published_norm_launch(
+    const Tensor& residual, const Tensor& gain, const Tensor& input_image,
+    const Weight& gate_up, const Tensor& output, void* mailbox,
+    std::size_t channel_bytes, float eps, int rank, cudaStream_t stream);
+#endif
 
 } // namespace ninfer::ops::detail

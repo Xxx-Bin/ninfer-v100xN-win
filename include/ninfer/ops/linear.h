@@ -73,8 +73,10 @@ enum class LinearPolicy : std::uint8_t {
  * MTP packed-weight problems accept every positive column extent T. Registered Vision problems
  * accept raw-patch P in `{4,8,...,131072}` or merged-token V in `[1,32768]`; a matrix column does
  * not inherently represent a text token. FP32_CTRL is unsupported.
- * SM70 W8 vocabulary heads additionally admit an exact load-time VoltaQpnPrepacked layout;
- * codes and FP16 scales are permuted without requantization, with consumers for all positive T.
+ * SM70 W8 vocabulary, MTP and registered 27B DFlash2 projections additionally admit an exact
+ * load-time VoltaQpnPrepacked layout; codes and FP16 scales are permuted without requantization,
+ * with consumers for all positive T. DFlash2's narrow contractions retain the original
+ * four-part K reduction; this differs from the MTP-specific 8/16-part compute profiles.
  *
  * @par Numerical contract
  * Test fixture code materializes the persistent weight as its logical FP32 dequantized matrix.
@@ -226,5 +228,33 @@ void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
 void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
                          std::span<const Tensor> out, std::span<const Tensor> staging,
                          const ExecutionContext& ec, const PeerEvents& events);
+
+// A16 row-parallel projection, represented BF16 rank sum and RMSNorm.
+// It has the same weights, scratch and disjointness requirements as row-parallel
+// Linear plus RMSNorm. Both the BF16 sum and the normalized BF16 result are live.
+void linear_row_parallel_rmsnorm(
+    std::span<const Tensor> x, std::span<const Weight> w, std::span<const Tensor> sum,
+    std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+    const ExecutionContext& ec, const PeerEvents& events);
+
+// BF16 row-parallel projection followed by the represented rank sum, BF16
+// residual update and RMSNorm. The per-rank projection output is scratch.
+void linear_row_parallel_residual_rmsnorm(
+    std::span<const Tensor> x, std::span<const Weight> w, std::span<const Tensor> partial,
+    std::span<const Tensor> residual, std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec, const PeerEvents& events);
+
+// A16 projection with a BF16 logit boundary, followed by exact local
+// argmax. Only the represented winning score and row are observable.
+// Scratch is a disjoint, caller-owned BF16 [N,T] tensor.
+// Retains the W8 BF16 logits and global tie order while publishing each
+// verifier column's winner from the final shard reduction.
+bool try_linear_argmax_tp4_packet(std::span<const Tensor> input,
+    std::span<const Weight> heads, int valid_rows, std::span<const Tensor> tokens,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec, const PeerEvents& events);
+
+void linear_argmax(const Tensor& x, const Weight& weight, Tensor& scratch,
+                   Tensor& values, Tensor& indices, std::int32_t valid_rows,
+                   WorkspaceArena& workspace, int device_sm, cudaStream_t stream);
 
 } // namespace ninfer::ops

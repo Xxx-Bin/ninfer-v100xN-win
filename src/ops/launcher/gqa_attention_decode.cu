@@ -8,6 +8,7 @@
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/launcher/gqa_attention_qpn_volta.h"
 #include "ops/kernel/gqa_attention_decode_i8_tc_volta.cuh"
+#include "ops/kernel/gqa_attention_decode_i8_tp4_long_reduce.cuh"
 #include "ops/kernel/gqa_attention_prefill_volta.cuh"
 #endif
 #include "core/device.h" // CUDA_CHECK
@@ -22,11 +23,15 @@ namespace ninfer::ops::detail {
 namespace {
 
 __global__ void remap_positions_kernel(const std::int32_t* positions,
-                                       const std::int32_t* indices, std::int32_t* out, int count) {
+                                       const std::int32_t* indices, const std::int32_t* table_rows,
+                                       std::int32_t* out, int count, int width, int pages) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const int p = positions[i];
-        out[i] = indices[p / kPagedKVPageSize] * kPagedKVPageSize + p % kPagedKVPageSize;
+        const int row = table_rows != nullptr ? table_rows[i / width] : 0;
+        const int page = p >= 0 && p / kPagedKVPageSize < pages
+            ? indices[row * pages + p / kPagedKVPageSize] : -1;
+        out[i] = page >= 0 ? page * kPagedKVPageSize + p % kPagedKVPageSize : -1;
     }
 }
 
@@ -92,13 +97,16 @@ std::int32_t gqa_small_t_split_count(std::int32_t window, std::int32_t tokens, D
 
 template <typename Geometry>
 std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int32_t tokens,
-                                         DType dtype) {
+                                         DType dtype, std::int32_t batch_size = 1) {
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
         if (window < envelope.min_visible_keys || window > envelope.max_visible_keys) { return; }
-        const auto splits =
-            gqa_small_t_split_count<Geometry>(static_cast<std::int32_t>(window), tokens, dtype,
-                                               envelope.volta_long_attention);
+        auto splits = gqa_small_t_split_count<Geometry>(
+            static_cast<std::int32_t>(window), tokens, dtype, envelope.volta_long_attention);
+        if (dtype == DType::I8) {
+            splits = gqa_volta_grouped_i8_splits<Geometry>(
+                splits, window, tokens, batch_size, envelope.volta_long_attention);
+        }
         capacity = capacity > splits ? capacity : splits;
     };
     include(envelope.min_visible_keys);
@@ -176,7 +184,12 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
 #ifdef NINFER_VOLTA_BUILD
     if constexpr ((Geometry::QHeads == 12 || Geometry::QHeads == 6) &&
                   (TokenTile == 5 || TokenTile == 6)) {
-        if (volta_long_attention && implementation_window > 16390) {
+        const bool short_batch = Geometry::QHeads == 6 && MultiBatch && TokenTile == 5 &&
+                                 partial_acc.dtype == DType::FP32;
+        constexpr bool tp4_single_verify = Geometry::QHeads == 6 && !MultiBatch && TokenTile == 5;
+        if (volta_long_attention &&
+            (implementation_window > 16390 || short_batch || tp4_single_verify ||
+             (Geometry::QHeads == 6 && !MultiBatch && TokenTile == 6 && implementation_window <= 4096))) {
             const __nv_bfloat16* new_k = nullptr;
             const __nv_bfloat16* new_v = nullptr;
             if constexpr (CacheInput::writes_cache) {
@@ -189,7 +202,11 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
         }
     }
     if constexpr ((Geometry::QHeads == 12 || Geometry::QHeads == 6) && TokenTile == 1) {
-        if (implementation_window > 16390) {
+        const bool short_batch = Geometry::QHeads == 6 && MultiBatch && volta_long_attention &&
+                                 (invocation.batch_size == 8 || implementation_window > 4096);
+        const bool short_single = Geometry::QHeads == 6 && !MultiBatch &&
+                                  volta_long_attention && implementation_window <= 4096;
+        if (implementation_window > 16390 || short_batch || short_single) {
             const __nv_bfloat16* new_k = nullptr;
             const __nv_bfloat16* new_v = nullptr;
             if constexpr (CacheInput::writes_cache) {
@@ -222,9 +239,20 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
                         : static_cast<const std::int32_t*>(invocation.table_rows->data),
                     cache.block_tables.ne[0], invocation.width, invocation.full_width,
                     invocation.column_begin, logical_capacity, scale,
-                    static_cast<__nv_bfloat16*>(partial_acc.data),
-                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data));
+                    static_cast<GqaPartial<Fp32Pv>*>(partial_acc.data),
+                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                    volta_long_attention);
         };
+        if constexpr (Geometry::QHeads == 6 && MultiBatch) {
+            if (partial_acc.dtype == DType::FP32) {
+                // Independent requests provide the grid. FP32 PV avoids the
+                // FP16 MMA accumulation bias for nonzero-mean value histories;
+                // keep its private numerator in FP32 through the split merge.
+                launch_volta.template operator()<8, true>();
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
         if constexpr ((Geometry::QHeads == 12 || Geometry::QHeads == 6) && TokenTile == 5) {
             if (implementation_window > 16390) {
                 launch_volta.template operator()<8>();
@@ -377,11 +405,11 @@ PagedKVBatchLayerView single_row_batch_view(const PagedKVLayerView& cache) {
 
 } // namespace
 
-bool gqa_attention_uses_small_t(std::int32_t tokens) { return tokens >= 1 && tokens <= 6; }
-
 std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
                                           DType cache_dtype, GqaExecutionEnvelope envelope) {
-    if (tokens < 1 || tokens > 6 || (cache_dtype != DType::BF16 && cache_dtype != DType::I8) ||
+    if (tokens < 1 || (tokens > 6 && !gqa_attention_uses_wide_long_verify(
+            q_heads, tokens, cache_dtype, envelope)) ||
+        (cache_dtype != DType::BF16 && cache_dtype != DType::I8) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys) {
         throw std::invalid_argument("gqa_attention split capacity: invalid profile");
     }
@@ -396,11 +424,12 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                                       const GqaSmallTInvocation& invocation,
                                       GqaExecutionEnvelope envelope, Tensor& partial_acc,
                                       Tensor& partial_m, Tensor& partial_l, Tensor& out,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, const __nv_bfloat16* fused_gate = nullptr) {
     const auto logical_capacity      = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto implementation_window = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto splits =
-        gqa_small_t_launch_capacity<Geometry>(envelope, invocation.width, cache.dtype);
+        gqa_small_t_launch_capacity<Geometry>(envelope, invocation.width, cache.dtype,
+                                              invocation.batch_size);
 
     // BF16 keeps its row-tile warp count; INT8 selects its producer/consumer
     // geometry inside launch_tc_partial_i8.
@@ -451,6 +480,26 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     case 6:
         NINFER_GQA_SMALL_T_DISPATCH(6, 4);
         break;
+#ifdef NINFER_VOLTA_BUILD
+    case 7:
+    case 8:
+        if constexpr (Geometry::QHeads == 12 || Geometry::QHeads == 6) {
+            if (!gqa_attention_uses_wide_long_verify(Geometry::QHeads, invocation.width,
+                                                     cache.dtype, envelope)) {
+                throw std::invalid_argument("wide verifier requires the TP2/TP4 INT8 long profile");
+            }
+            const __nv_bfloat16* new_k = nullptr;
+            const __nv_bfloat16* new_v = nullptr;
+            if constexpr (CacheInput::writes_cache) {
+                new_k = input.k;
+                new_v = input.v;
+            }
+            gqa_attention_verify_qpn_volta_launch(q, new_k, new_v, pos, scale, cache,
+                invocation, logical_capacity, splits, partial_acc, partial_m, partial_l, stream);
+            break;
+        }
+        throw std::invalid_argument("wide verifier requires TP2 or TP4 head geometry");
+#endif
     default:
         throw std::invalid_argument("gqa_attention_small_t_launch: unsupported T");
     }
@@ -463,11 +512,16 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
     const dim3 reduce_grid(Geometry::QHeads, div_up(kGqaHeadDim, kDChunk),
                            invocation.width * invocation.batch_size);
     const auto launch_reduce = [&]<bool Int8, bool MultiBatch, bool Masked, bool Offset>() {
-        const auto launch_staged = [&]<int SplitTile, bool DirectNumerator = false>() {
-            gqa_attention_small_t_reduce_output_kernel<Geometry, kDChunk, Int8, MultiBatch, Masked,
-                                                       Offset, SplitTile, DirectNumerator>
-                <<<reduce_grid, kReduceBlock, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(partial_acc.data),
+        const auto launch_staged = [&]<int SplitTile, bool DirectNumerator = false,
+                                      bool Fp32Partial = false, int Dimensions = kDChunk,
+                                      bool ApplyGate = false, bool Selected = false>() {
+            const dim3 grid(reduce_grid.x, div_up(kGqaHeadDim, Dimensions),
+                            Selected ? 1 : reduce_grid.z);
+            gqa_attention_small_t_reduce_output_kernel<Geometry, Dimensions, Int8, MultiBatch, Masked,
+                                                       Offset, SplitTile, DirectNumerator, Fp32Partial,
+                                                       ApplyGate, Selected>
+                <<<grid, kReduceBlock, 0, stream>>>(
+                    static_cast<const GqaPartial<Fp32Partial>*>(partial_acc.data),
                     static_cast<const float*>(partial_m.data),
                     static_cast<const float*>(partial_l.data),
                     static_cast<const std::int32_t*>(pos.data),
@@ -476,11 +530,82 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                         : static_cast<const std::int32_t*>(invocation.valid_columns->data),
                     invocation.width, invocation.full_width, invocation.column_begin,
                     invocation.batch_size, splits, static_cast<__nv_bfloat16*>(out.data),
-                    envelope.volta_long_attention);
+                    envelope.volta_long_attention, fused_gate,
+                    Selected ? static_cast<const std::int32_t*>(invocation.selected_column->data)
+                             : nullptr);
         };
 #ifdef NINFER_VOLTA_BUILD
+        if constexpr (Int8 && Geometry::QHeads == 6 && !MultiBatch && !Offset) {
+            if (invocation.selected_column != nullptr) {
+                if constexpr (Masked) {
+                    if (implementation_window <= 4096) {
+                        launch_staged.template operator()<1, true, false, kGqaHeadDim, true, true>();
+                    } else {
+                        launch_staged.template operator()<8, true, false, kDChunk, true, true>();
+                    }
+                    return;
+                }
+            }
+            if (invocation.width == 6 && envelope.volta_long_attention &&
+                fused_gate == nullptr && implementation_window <= 4096) {
+                launch_staged.template operator()<1, true, false, kGqaHeadDim>();
+                return;
+            }
+            if (envelope.volta_long_attention && invocation.width == 5 &&
+                implementation_window <= 4096 && splits <= 128) {
+                const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, 5);
+                gqa_attention_tp4_long_verify_reduce_kernel<Masked, 5, true>
+                    <<<grid, 128, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(partial_acc.data),
+                        static_cast<const float*>(partial_m.data),
+                        static_cast<const float*>(partial_l.data),
+                        static_cast<const std::int32_t*>(pos.data),
+                        Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
+                               : nullptr,
+                        splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
+                return;
+            }
+            if (fused_gate != nullptr) {
+                if (implementation_window <= 4096) {
+                    launch_staged.template operator()<1, true, false, kGqaHeadDim, true>();
+                } else if (implementation_window > 65536 && invocation.width != 6) {
+                    const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, invocation.width);
+                    const auto launch_long = [&]<int Tokens>() {
+                        gqa_attention_tp4_long_verify_reduce_kernel<Masked, Tokens>
+                            <<<grid, 128, 0, stream>>>(
+                                static_cast<const __nv_bfloat16*>(partial_acc.data),
+                                static_cast<const float*>(partial_m.data),
+                                static_cast<const float*>(partial_l.data),
+                                static_cast<const std::int32_t*>(pos.data),
+                                Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
+                                       : nullptr,
+                                splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
+                    };
+                    if (invocation.width == 1) { launch_long.template operator()<1>(); }
+                    else { launch_long.template operator()<5>(); }
+                } else if (implementation_window > 32768 &&
+                           invocation.width != 1 && invocation.width != 6) {
+                    launch_staged.template operator()<16, false, false, kDChunk, true>();
+                } else {
+                    launch_staged.template operator()<8, false, false, kDChunk, true>();
+                }
+                return;
+            }
+        }
+        if constexpr (Int8 && Geometry::QHeads == 6 && MultiBatch) {
+            if (partial_acc.dtype == DType::FP32) {
+                if (invocation.batch_size >= 4 && invocation.width == 5 &&
+                    envelope.volta_long_attention && implementation_window <= 16390) {
+                    launch_staged.template operator()<8, true, true, kGqaHeadDim>();
+                } else {
+                    launch_staged.template operator()<8, true, true>();
+                }
+                return;
+            }
+        }
         if constexpr (Int8 && Geometry::QHeads == 6) {
-            if (envelope.volta_long_attention && implementation_window > 65536) {
+            if (envelope.volta_long_attention && implementation_window > 65536 &&
+                (MultiBatch || invocation.width != 6)) {
                 launch_staged.template operator()<8, true>();
                 return;
             }
@@ -530,12 +655,14 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-                                  Tensor& out, cudaStream_t stream) {
+                                  Tensor& out, cudaStream_t stream, const Tensor* fused_gate,
+                                  const Tensor* selected_column) {
     const GqaAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                static_cast<const __nv_bfloat16*>(v.data)};
     const GqaSmallTInvocation invocation{
         .valid_columns = valid_columns.data == nullptr ? nullptr : &valid_columns,
         .table_rows    = &table_rows,
+        .selected_column = selected_column,
         .full_width    = q.ne[2],
         .column_begin  = column_begin,
         .width         = width,
@@ -544,7 +671,8 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
     dispatch_gqa_geometry(q.ne[1], [&]<typename Geometry>() {
         gqa_attention_small_t_launch_for<Geometry>(q, input, pos, scale, cache, invocation,
                                                    envelope, partial_acc, partial_m, partial_l, out,
-                                                   stream);
+                                                   stream, fused_gate == nullptr ? nullptr
+                                                       : static_cast<const __nv_bfloat16*>(fused_gate->data));
     });
 }
 
@@ -571,12 +699,13 @@ void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, flo
 }
 
 void gqa_remap_positions_launch(const Tensor& positions, const Tensor& page_indices,
-                                Tensor& out, cudaStream_t stream) {
+                                const Tensor& table_rows, Tensor& out, cudaStream_t stream) {
     const int count = positions.ne[0] * positions.ne[1];
     remap_positions_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(page_indices.data),
-        static_cast<std::int32_t*>(out.data), count);
+        static_cast<const std::int32_t*>(table_rows.data),
+        static_cast<std::int32_t*>(out.data), count, positions.ne[0], page_indices.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 

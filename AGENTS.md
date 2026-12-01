@@ -104,9 +104,11 @@ intermediate artifacts are excluded unless requested or themselves the deliverab
 
 ## Current product contract
 
-NInfer is a from-scratch C++/CUDA inference engine for a small set of explicitly registered
-checkpoint artifacts. This checkout's active target is maximum single-request performance on
-two Tesla V100-SXM2 16 GB cards using CUDA 12.8 and `sm_70`. It combines the RTX 3060 TP2 path
+NInfer V100xN is a from-scratch C++/CUDA inference engine for a small set of explicitly registered
+checkpoint artifacts. Its measured scope includes the local two-card TP2 target and the
+separately qualified four-card TP4 extension, using CUDA 12.8 and `sm_70`. The original local
+target remains maximum single-request performance on two Tesla V100-SXM2 16 GB cards.
+It combines the RTX 3060 TP2 path
 with the Volta implementation from `geoffwatts/ninfer-v100`. Ampere `sm_86` and early Ada `sm_89`
 builds remain available; the RTX 5090 `sm_120a` results are inherited upstream evidence, not
 measurements of this target. The supported identities are
@@ -114,9 +116,10 @@ measurements of this target. The supported identities are
 `qwen3.8-27b/nvfp4`, `qwen3.8-27b/fp8`, `qwen3.8-27b/gguf-q4-k-m`, and
 `qwen3.6-35b-a3b/groupwise-int`.
 The explicitly requested QUASAR trial adds `qwen3.8-27b/quasar-nvfp4`, currently restricted to
-SM70 TP2 Text/None/MTP/DFlash, TP2 image/video Vision with None/MTP, experimental TP4
-Text/None/MTP, and experimental PP2 Text/None/MTP. Vision excludes DFlash, PP2 and the fast-decode numerical profile. Vision admits the default-off
-long-attention profile on TP2 with complete INT8 group-64 KV. It registers the published QUASAR v3 container identity, preserves its
+SM70 TP1 None/MTP with optional CPU Vision, TP2 and experimental TP4 Text/None/MTP/DFlash or
+Vision/None/MTP, and experimental PP2 Text/None/MTP. Vision admits fast decode on TP1/TP2/TP4
+and long attention on TP2/TP4 with complete INT8 group-64 KV. Both are opt-in Engine flags.
+It registers the published QUASAR v3 container identity, preserves its
 256 NVFP4 parents and FP32 activation divisors, and keeps its W8 vocabulary/MTP and BF16 GDN
 controls and optional W8/BF16 DFlash2 package. The 27B draft window remains at most seven.
 This artifact's QAT/conversion quality is not established by inference smoke tests.
@@ -135,8 +138,18 @@ single-request TP4 Text/MTP on Qwen3.8-27B official NVFP4, QUASAR NVFP4 and nati
 FP8. QUASAR TP4 admits the default-off long-attention and fast-decode profiles; its four-card
 qualification and measurements are recorded separately from official NVFP4/native FP8. Native FP8 preserves
 source E4M3 codes and BF16 block multipliers without requantization and requires TP4 on SM70.
-TP4 Vision/DFlash and other TP4 identities are not admitted. Operator checks on the local two
-cards do not substitute for four-card whole-model/state or end-to-end performance evidence.
+TP4 Vision and experimental single-request text-only DFlash2 are available for QUASAR only.
+DFlash2 places the selector and draft attention on rank 0 and uses all ranks for target
+verification and vocabulary projection. TP4 also row-shards the draft MLP across the four ranks.
+Release 0.2.1 additionally qualifies QUASAR TP4 Text/MTP4 with one to eight active requests.
+Packed batch projections and 640 KiB device packet channels cover up to 64 columns; fused
+sum/norm handoff, per-request GDN completion counters and short-context batch attention keep
+the family scheduler and private request state. Short TP4 batch attention uses FP32 PV and
+private split numerators before the public BF16 output. Arithmetic association and MTP
+acceptance can change; no new GPQA is claimed. At 180000 shared KV tokens, only two
+85000-input / 512-output requests fit together, so offered concurrency is not actual decode
+batch size. Complete-code prompt measurements and older truncated raw-prefix diagnostics
+are separate workloads; see docs/performance.md.
 The explicitly requested WSL2 extension targets QUASAR SM70 TP2 Text/MTP4 on two V100-SXM2
 16 GB cards without direct P2P. Small aligned BF16 reductions may use startup-owned mapped
 host packets with system fences and device-local epochs; wider reductions and gathers retain
@@ -161,7 +174,7 @@ The 27B draft window is at most seven. On this V100X2, the verified DFlash profi
 capacity with a 1024-token prefill chunk, not the 180000-capacity MTP acceptance profile.
 
 The optional `volta_long_attention` profile admits SM70 27B TP2/TP4, PP1 experimental 1–8-request
-Text/None/MTP and TP2 Vision/None/MTP with complete INT8 group-64 KV, without RAM-KV. It retains every
+Text/None/MTP, TP2/TP4 QUASAR Text/DFlash, or supported Vision/None/MTP with complete INT8 group-64 KV, without RAM-KV. It retains every
 causally visible key but changes split partitioning, softmax association and PV accumulation;
 it is default-off and not bit-equivalent to ordinary attention. The 104-question local GPQA
 comparison is behavioral evidence, not a full 198-question evaluation or proof of losslessness.
@@ -181,8 +194,13 @@ qualification for this release uses the QUASAR v3 TP2/MTP4 artifact; no new GPQA
 Release 0.1.2 contains these Vision changes and an optional qualified Linux SM70 prebuilt;
 QUASAR TP4 qualification is recorded separately and ships in release 0.2.0.
 
-The optional `volta_fast_decode` profile is default-off and admits QUASAR SM70 TP2/TP4
-Text/None/MTP. It selects packed NVFP4 parents with FP32 scale-after-K-reduction and
+The optional `volta_fast_decode` profile is default-off and admits QUASAR SM70 TP1/TP2/TP4
+Text/None/MTP, supported Vision/None/MTP and TP2/TP4 Text/DFlash. DFlash keeps its native W8/BF16 drafter; its target verifier
+separately admits the optional seven/eight-query complete-history long-attention profile.
+At TP4, the DFlash2 draft MLP uses disjoint output-row shards and rank-local BF16
+writes. Qualified NVLink gathers read these shards on rank 0. The target fused
+width-eight verifier leaves the post-layer residual ready at every draft feature tap.
+Fast decode selects packed NVFP4 parents with FP32 scale-after-K-reduction and
 shape-specific packed MTP W8 reductions. The normal profile retains per-group FP16 scaling
 with the same exact weight layout, fusion and communication optimizations. Both paths keep
 original codes/scales/divisors and one resident copy. The fast profile can change logits and
@@ -193,6 +211,14 @@ removed the fixed speed goal and requested six decode trials, retaining MTP4: at
 overlap, MTP tail fusion, TP2 communication/norm, NVFP4 QPN scheduling, GDN value tiles,
 and verified history lookup. Neither 200 nor 250 tok/s is a completion condition or measured limit.
 No current-combination GPQA result is available.
+The 2026-11-15 TP2 DFlash7 follow-up ports both default-off numerical experiments.
+At the saved 85K raw-prefix fixture, ordinary/long/fast/both measure
+122.647/167.494/128.106/168.149 committed wall tok/s, two repetitions each.
+These are changed-output profiles, not exact-output kernel gains or quality scores.
+Long-only and combined actual-85K Graph/eager ID/logit/counter gates pass;
+short state/teacher-forced and independent FP64 Op checks pass. The HumanEval
+32-task throughput subset measures 301.212->302.380 with both; 2/64 outputs change.
+No new GPQA or pass@1 is established. See docs/performance.md for workload limits.
 The earlier remote TP4 campaign retains MTP4 and that host's 220 W / 1200 MHz limits. After the
 216.934 tok/s result, the user requested a measured same-host 1Cat comparison and reopened
 optimization toward a 300 committed tok/s stretch target at 85000 occupied input tokens.
@@ -246,10 +272,17 @@ control forces the qualified no-P2P staging route and verifies zero link-counter
 not a direct PCIe P2P measurement.
 See `docs/tp4.md`.
 
-The explicit RAM-KV experiment is optional SM70 27B TP1/TP2/PP2 single-request Text/None/MTP.
+The explicit RAM-KV experiment is optional SM70 27B None/MTP. TP2 PP1 admits one to eight
+requests with independent per-lane GPU windows and RAM archives. TP1 and PP2 admit one request.
+Each live GPU window scales with occupied context at the default 1:1.7 ratio, page-rounded and
+bounded by the prefill floor and the configured GPU cap. Startup reserves each lane's cap.
 It stores original packed KV in a bounded RAM archive and uses KVMem-inspired Q/K cosine
 mean-128 retrieval with chronological resident page tables. Keys are decoded from the original
 cache and inverse-rotated for the index; attention still consumes unchanged packed KV.
+TP1/TP2 PP1 CPU Vision requests use the dense prefill floor, less MTP lookahead, without
+prefix reuse or sparse retrieval. Single-GPU QUASAR places the text token embedding
+in mapped RAM on a 16 GB GPU or with RAM-KV. A 32 GB GPU with complete GPU KV keeps
+the embedding in VRAM.
 This is approximate attention (also during long prefill), not full-history semantic equivalence.
 The default route is unchanged.
 RAM archive budget and whole-process RSS/cgroup limits are distinct; external llama.cpp results
@@ -261,6 +294,12 @@ layers 0..31, device 0 layers 32..63 and output/MTP. Bounded chronological prefi
 overlap stages; decode visits both stages serially. Optional sparse RAM-KV is admitted.
 Vision, DFlash, storage mode
 and concurrency above one are not admitted. No request-time TP/PP migration is provided.
+
+The v0.2.1 TP2 concurrency update adds packed NVFP4 batch projections at T9..64 and
+640 KiB direct-P2P TP2 packet channels. T>32 reduction association can differ from the old
+CUTLASS path and changes measured C8 output/acceptance. Independent FP64 operator and
+real QUASAR C2/C4/C8 Graph/eager state checks qualify the route; no new GPQA is claimed.
+See docs/performance.md for the local 2K/16K/85K workload and throughput.
 
 One Engine owns one resident model, with one device, TP2, experimental PP2, or the selected TP4 domain on the 27B
 package and a startup-fixed
@@ -279,6 +318,14 @@ Serving admits transitions only with zero request lifetimes, rejects inference w
 transitioning, and preserves the startup configuration and cumulative execution counters.
 KV/GDN/prefix/processed-media caches do not survive; this is not request pause/resume. RAM survives
 reload for subsequent cycles and is released on server shutdown; failed reload remains retryable.
+
+The requested ESP residual projection is a default-off server startup profile exposed in the
+WebUI, PyQt GUI and TUI. It uses the benign-pair QUASAR v3 calibration on SM70 TP2/TP4 with PP1,
+one active text request, None or MTP, complete GPU KV, native RoPE and standard attention/decode.
+Each rank projects the completed BF16 residual at layers 4–44 before the next layer reads it.
+Prefill, decode, prefix reuse and CUDA Graphs share the Engine's immutable strength and vectors.
+Hot reload preserves the profile and starts with a cold cache. A strength change requires a
+server restart. The projection can change outputs. See `docs/serving.md#esp-residual-projection`.
 
 The 27B and 35B-A3B execution packages are peer compile-time Variants of one identity-free Qwen3.6
 family runtime. The family owns the shared `SequencePlan<Variant>`, `RequestPlan<Variant>`, and

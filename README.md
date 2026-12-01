@@ -1,6 +1,20 @@
-# NInfer V100X2
+# ninfer-v100xN
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Windows build](docs/windows-build.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
+
+## v0.3.0 · QUASAR TP4 decode and launchers
+
+On four NVLink V100-SXM2 16 GB GPUs, QUASAR MTP4 reaches **409.78 / 326.23 tok/s**
+on the 2K / 85K no-thinking code fixture. At 8K input and eight requests decoding together,
+the steady rate is **1,596.96 / 1,598.35 tok/s** versus **1,470.78 / 1,483.20**
+for 1Cat 1.5.4. The same-host comparison uses different activation and KV arithmetic.
+
+![TP4 single-request decode comparison](docs/assets/ninfer-tp4-decode.svg)
+
+This release includes dynamic TP2 RAM-KV windows, adaptive MTP, external Vision,
+and WebUI, PyQt and terminal hardware profiles with optional TP2/TP4 ESP.
+Linux SM70 binaries and a Docker archive are available.
+[Release](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.0) · [Single-request matrix](docs/performance.md#v030-tp4-single-request-decode-matrix) · [8K/C8 results](docs/tp4.md#v030-8k-c8-release-check)
 
 **Compared with the decode implementation before v0.1.0, committed throughput on the same 85K-token
 code task increased from 143.46 to 198.10 tok/s — about 38.1% faster.** Both measurements
@@ -12,9 +26,7 @@ change, and the current combination has no GPQA result.
 The earlier 220 W host's four-card NVLink optimization measures **283.118 / 283.367 committed wall tok/s** at
 85K input with QUASAR/MTP4 and both experimental flags, mean **283.242 ± 0.176**, retaining
 **220 W / 1200 MHz** limits. Prefill averages **2334.73 tok/s**, up from 1743 after adapting
-1Cat's collective and Split-D mechanisms. The same host's existing 1Cat 1.5.1 measures **98.25 / 102.51 tok/s** on the
-same 85K/MTP4 workload, with faster first token but different compute/KV precision and
-continuations. These are workload-aligned results, not an equal-quality comparison.
+1Cat's collective and Split-D mechanisms.
 TP4 normal, prefix and actual-85K Graph/eager state checks pass. Split-D and the experimental
 profiles can change output; no current-combination GPQA was run. On the separate **300 W** host,
 the same 85K/MTP4 fixture now measures **322.138 / 322.218 tok/s** (mean **322.178**), with
@@ -25,13 +37,91 @@ These TP4 changes ship in **v0.2.0**, alongside Linux SM70 prebuilt and Docker i
 Fast single-request Qwen3.8-27B inference on **2 × Tesla V100-SXM2 16 GB**, CUDA 12.8 / SM70.
 The local cards use PCIe P2P through SXM2-to-PCIe adapters, **without NVLink**.
 **QUASAR NVFP4 v3 is the recommended model**, with TP2, INT8 group-64 KV and CUDA Graphs.
-Text-only startup loads zero Vision weights. Optional TP2 image/video uses the same artifact;
-GUI/TUI provide a Vision ON/OFF switch, off by default.
+Optional image/video input uses the same QUASAR artifact on TP2 and experimental TP4. The
+GUI/TUI Vision switch is off by default.
 
 Maintainer's personal experience: “It feels in the same tier as FP8.”
 The authors report GPQA-D 90.91% versus BF16 91.41%, and AIME'26 100% for both.
 These are external source-checkpoint results, not our V100 conversion scores or proof of
 losslessness. [Sources, independent comparison and limitations](docs/model-quality.md).
+
+## Earlier xhigh coding decode measurements
+
+Single-request QUASAR NVFP4 results on a host with four NVLink-connected 16 GB V100-SXM2
+GPUs at a 300 W limit per card. Both engines use the same input IDs and sampling settings.
+
+| Backend | 2K decode (tok/s) | 85K decode (tok/s) |
+|---|---:|---:|
+| NInfer TP2 MTP3 | 132.78 | 99.19 |
+| NInfer TP2 MTP4 | 147.52 | 117.12 |
+| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| NInfer TP4 MTP3 | 193.11 | 142.48 |
+| NInfer TP4 MTP4 | 220.24 | 193.89 |
+| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| NInfer TP4 DSpine / 15 (experimental) | 94.00 | 78.40 |
+| 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
+| 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
+| 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
+
+All runs reached the 4096-token generation cap during reasoning. For DFlash2 with
+seven drafts, NInfer measured 8.0% higher decode throughput at 2K and 31.1% at 85K
+on this workload. The engines use different KV formats and verifier arithmetic.
+[Acceptance and method](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
+
+## v0.2.2 · QUASAR on one 16 GB V100
+
+One V100-SXM2 16 GB now runs QUASAR NVFP4 text with MTP4. On the same 85,000-token code input,
+the v0.2.2 release build measured **951.5 tok/s** cold prefill and **113.8 tok/s** committed decode
+with a 9,472-token GPU window that retrieves older KV from host RAM. At that same window and
+prefill chunk, the earlier development build measured **91.0 tok/s** decode. Retrieval and
+experimental arithmetic can change output. Quality under this RAM-KV profile remains unmeasured.
+[Measurements](docs/performance.md#v022-single-v100-16-gb) · [Single-card launch command](docs/prebuilt.md#single-v100-16-gb)
+
+## v0.2.1: TP2 / TP4 concurrency and serving fixes
+
+QUASAR NVFP4 / MTP4 now uses packed batch projections, direct packet publication and fused
+sum/norm handoff on TP2 and TP4. Complete **2K coding chats**, 512 output tokens per request:
+
+| Route | C1 | C2 | C4 | C8 |
+|---|---:|---:|---:|---:|
+| 4 × V100 16 GB, NVLink TP4 | 312.1 | 436.6 | 702.0 | **1083.4** |
+| 2 × V100 16 GB, NVLink TP2 | 223.5 | 312.4 | 471.4 | **677.9** |
+| 2 × V100 16 GB, PCIe P2P without NVLink | 220.8 | 297.2 | 436.0 | **603.9** |
+
+These are total committed decode tok/s from executor rounds, excluding prefill, with Graphs,
+greedy optimized-head MTP4 and both experimental profiles. C8 draft acceptance is **74.4%**
+for TP4 and **76.4%** for both TP2 routes. The two TP2 hosts differ in more than NVLink.
+The new short prompt retains its complete task and assistant prefix. Earlier **493.1 / 554.0**
+short-input results used a truncated raw prefix and remain separate diagnostics; changing the
+prompt is not a software speedup.
+
+The **85K C1/C2/C4/C8 matrix** reports actual batch and whole-wave latency as well as pure
+decode. At 180K shared KV, only two 85K requests fit together, so offered C8 is not eight
+simultaneous decode streams. C8 reaches **317.8 / 200.3 / 198.2 tok/s** for TP4 NVLink,
+TP2 NVLink and local PCIe TP2, respectively, with mean actual batches of about **1.23**.
+The same-host control is now **1Cat 1.5.2 / QUASAR NVFP4 / MTP4**, with all eight
+2K/85K × C1/C2/C4/C8 cases measured. It uses FP16 activations / E4M3 KV; its HTTP
+token-ID windows are reported separately from NInfer's BF16 / INT8-G64 executor timing.
+These are speed references with different numerical profiles, not equal-quality comparisons.
+For 2K/C8, the common decode windows measure **1160.9 tok/s** for NInfer TP4's sampled
+executor window and **549.96 / 552.96 tok/s** for 1Cat's two SSE waves (mean **551.46**).
+Whole-wave output rates are **444.6** for NInfer and **169.02 / 170.49 tok/s** for 1Cat.
+At 85K/C8 neither engine has a common decode window across all submitted requests.
+With a 128-token per-request prefill cap, 1Cat measures **92.17 tok/s over the union of
+active decode lifetimes**, not eight simultaneously decoding; the whole wave takes **322.04 s**.
+The timing windows, scheduling and KV capacities are documented separately.
+[Full matrices, acceptance, source comparison and method](docs/performance.md#tp4-concurrent-packed-batch-decode-2026-11-05).
+
+![Complete-code concurrency measurements](docs/assets/tp4-concurrency/quasar-concurrency.svg)
+
+TP4 adds batch-aware short-context attention and per-request GDN record/norm. Independent
+FP64 operator checks, C2/C4/C8 normal/longfast Graph/eager output and acceptance checks, and
+actual-85K state/replay checks pass. Reduction association and draft acceptance can change;
+**no new GPQA**. Long attention and fast decode remain default-off.
+These changes ship as v0.2.1 source, Linux SM70 prebuilt binaries and a loadable Docker image.
+
+This release also fixes tokenization deadline/cancellation (#6) and DSH Responses requests
+with `prompt_cache_key` and optional reasoning hints (#4).
 
 ## v0.2.0: TP4, hot model residency and packaged Docker
 
@@ -92,7 +182,7 @@ Releases provide source archives, update logs and an explicit 85K performance co
 
 ## QUASAR measurements — 2026-10-19
 
-The latest speed-only matrix is complete: **80 measured requests**, four text tasks, native
+The earlier single-request speed-only matrix contains **80 measured requests**, four text tasks, native
 input lengths through **85,000 occupied tokens**, and the two saved GUI configurations below.
 Both use TP2, optimized-head **MTP4**, complete INT8 group-64 KV, CUDA Graphs and chunk 2560.
 Fast decode is **off in both**; the Text configuration enables experimental long attention.
@@ -115,8 +205,8 @@ Answers were not graded; no new GPQA or other capability evaluation was run.
 
 `--volta-long-attention` retains every historical KV entry but changes floating-point
 reductions and can change output. `--volta-fast-decode` changes NVFP4/MTP arithmetic.
-Both are off by default and exposed as experiments in GUI/TUI; Vision supports long attention
-and still excludes fast decode.
+Both are off by default in GUI/TUI. QUASAR Vision supports fast decode on TP2 and experimental
+TP4, and long attention on TP2. [Vision validation](docs/tp4.md#quasar-vision).
 A separate 85K-input / 180K-capacity coding fixture measured **198.105 / 198.097 tok/s**
 with both enabled and MTP4. Its current combination has no GPQA result. Throughput depends
 on the task and draft acceptance; this is not a general 200 tok/s result.
@@ -237,7 +327,9 @@ env LD_LIBRARY_PATH="$PWD/build/_deps/install/lib:/usr/local/cuda-12.8/lib64${LD
 ```
 
 For DFlash7 use capacity 98304, chunk 1024 and `--spec dflash --draft-tokens 7`, omitting
-`--lm-head-draft`. Output is bounded by remaining context.
+`--lm-head-draft`. With QUASAR, select TP2 or experimental TP4. Both admit the default-off
+`--volta-long-attention` and `--volta-fast-decode` profiles, which can change output and acceptance.
+[DFlash measurements and limits](docs/performance.md). Output is bounded by remaining context.
 For CLI use `build-v100/apps/ninfer` with the same inference flags and `--prompt TEXT --max-new N`.
 Installed GPU count does not fix runtime width: `--tp 2 --devices 4,6` selects a pair on an
 eight-card host. With `CUDA_VISIBLE_DEVICES=4,6`, use logical devices `0,1`.

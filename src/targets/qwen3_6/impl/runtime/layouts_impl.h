@@ -102,8 +102,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     if (tp != 1 && tp != 2 && tp != 4) {
         throw std::invalid_argument("sequence plan tp must be 1, 2 or 4");
     }
+    const bool mtp_candidate_fold = LinearStateSlots::use_mtp_candidate_fold(
+        tp, plan.max_concurrency, plan.draft_window, plan.features.mtp(), plan.volta_long_attention,
+        plan.features.volta_fast_decode);
     const std::int32_t linear_state_slots =
-        LinearStateSlots::state_slot_count(plan.max_concurrency) + (plan.ram_kv.gpu_tokens != 0 ? 1 : 0);
+        LinearStateSlots::state_slot_count(plan.max_concurrency) +
+        static_cast<int>(plan.ram_kv.gpu_tokens != 0 || mtp_candidate_fold);
+    // In single-GPU RAM-KV the rewrite and final-query preview images are only copied.
+    const int host_checkpoints = tp == 1 && plan.pp == 1 && plan.ram_kv.gpu_tokens != 0 ? 2 : 0;
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
     const std::uint32_t logical_pages  = page_count(plan.capacity);
@@ -133,6 +139,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .text_physical_page_groups = physical_pages,
                      .mtp_physical_page_groups  = mtp_physical_pages,
                      .ram_kv                    = plan.ram_kv.gpu_tokens != 0,
+                     .host_retrieval_keys       = tp == 1 && plan.pp == 1 && plan.ram_kv.gpu_tokens != 0,
                      .linear_attention =
                          {
                              .layers         = static_cast<std::uint32_t>(TextConfig::gdn_layers() / plan.pp),
@@ -141,9 +148,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                              .value_heads    = TextConfig::gdn_value_heads / tp,
                              .value_head_dim = TextConfig::gdn_value_head_dim,
                              .key_head_dim   = TextConfig::gdn_key_head_dim,
-                             .slot_count     = linear_state_slots,
+                             .slot_count     = linear_state_slots - host_checkpoints,
                              .conv_dtype     = DType::BF16,
                          },
+                     .host_checkpoint_slots = host_checkpoints,
                  });
     if (plan.speculative_backend != SpeculativeBackend::None) {
         // Replay records follow the device's layer/head geometry. Record capacity and
@@ -214,7 +222,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                          .batch_capacity = plan.max_concurrency,
                                          .draft_window   = plan.draft_window,
                                          .gdn_record_norm_heads =
-                                             plan.features.mtp() && TextConfig::gdn_value_heads / tp == 12
+                                             (plan.features.mtp() || plan.features.dflash()) &&
+                                                     TextConfig::gdn_value_heads / tp == 12
                                                  ? 12 : 0,
                                          .enable_mtp     = plan.features.mtp(),
                                          .enable_dflash  = plan.features.dflash()});
@@ -239,6 +248,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     out.rewrite_checkpoint_hidden = add_tensor(
         builder, DType::BF16, {TextConfig::hidden, static_cast<std::int32_t>(plan.max_concurrency)},
         "rewrite checkpoint hidden");
+    if (plan.esp_projection) {
+        out.esp_directions = add_tensor(builder, DType::FP32, {TextConfig::hidden,
+            static_cast<std::int32_t>(plan.esp_projection->directions.size() / TextConfig::hidden)},
+            "ESP directions");
+    }
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     out.kv_payload_bytes =
         out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
@@ -256,7 +270,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto drafts = static_cast<std::int32_t>(plan.draft_window);
     const auto verify = drafts + 1;
     const ops::GqaExecutionEnvelope text_envelope{1, plan.ram_kv.gpu_tokens != 0
-        ? std::min(plan.capacity, plan.kv_capacity + (plan.features.mtp() ? 64U : 0U))
+        ? std::min(plan.capacity, plan.ram_kv.gpu_tokens + (plan.features.mtp() ? 64U : 0U))
         : plan.capacity, plan.volta_long_attention};
 
     const auto matrix  = [](WorkspaceLayoutBuilder& layout, DType dtype, std::int32_t rows,
@@ -283,7 +297,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace_recipe::text_attention_results<TextConfig>(layout, last);
         scratch(layout, ops::gqa_attention_workspace_capacity_bytes(
                             TextConfig::query_heads, plan.kv_dtype, envelope, batch_size, min_width,
-                            max_width));
+                            max_width, plan.ram_kv.gpu_tokens != 0));
         scratch(layout, Variant::attention_output_projection_workspace_capacity_bytes(
                             plan.weights_profile, plan.tp, phase, first, last));
     };
@@ -314,6 +328,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         TextConfig::gdn_key_heads, TextConfig::gdn_value_heads, true, first, last));
         }
         (void)workspace_recipe::gdn_normalized_output<TextConfig>(layout, last);
+#ifdef NINFER_VOLTA_BUILD
+        if (plan.tp == 4 && path == GdnWorkspacePath::ReplayRecord && batch_size >= 4 &&
+            min_width <= 5 && max_width >= 5) {
+            auto inverse = layout.scope();
+            (void)layout.alloc(DType::FP32, {2, 4, 5, batch_size});
+        }
+#endif
         scratch(layout, Variant::gdn_output_projection_workspace_capacity_bytes(
                             plan.weights_profile, plan.tp, phase, first, last));
     };
@@ -329,9 +350,26 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                  std::int32_t batch_size, std::int32_t min_width,
                                  std::int32_t max_width, ops::GqaExecutionEnvelope envelope) {
         auto norm_scope = layout.scope();
-        if (plan.tp > 1 && first <= 8) {
-            (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, std::min(last, 8));
-            (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, std::min(last, 8));
+#ifdef NINFER_VOLTA_BUILD
+        const bool dflash8 = plan.features.dflash() && first <= 8 && last >= 8;
+        if (plan.tp == 4 && phase == qwen3_6::TextPhase::Verify && (first <= 5 || dflash8)) {
+            (void)layout.alloc(DType::FP32, {2, 32, dflash8 ? 8 : std::min(last, 5)});
+        }
+        const int gdn_image_width = min_width <= 8 && max_width >= 8 ? 8
+            : min_width <= 5 && max_width >= 5 ? 5 : 0;
+        if (plan.tp == 4 && path == GdnWorkspacePath::ReplayRecord && batch_size == 1 &&
+            gdn_image_width != 0) {
+            (void)layout.alloc(DType::FP16, {TextConfig::hidden, gdn_image_width});
+        }
+#endif
+        const auto norm_limit = workspace_recipe::tp_norm_handoff_limit(plan.tp);
+        if (plan.tp > 1 && first <= norm_limit) {
+            (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, std::min(last, norm_limit));
+            (void)workspace_recipe::post_mixer_hidden<TextConfig>(layout, std::min(last, norm_limit));
+        }
+        if (plan.tp == 4 && phase == qwen3_6::TextPhase::Verify && batch_size == 8 &&
+            min_width <= 5 && max_width >= 5) {
+            (void)layout.alloc(DType::FP32, {TextConfig::hidden / plan.tp, 40});
         }
         attention_stage(layout, first, last, phase, batch_size, min_width, max_width, envelope);
         gdn_stage(layout, first, last, phase, path, batch_size, min_width, max_width);
@@ -354,7 +392,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         scratch(layout, Variant::mtp_attention_projection_workspace_capacity_bytes(plan.weights_profile, plan.tp, tokens, tokens));
         (void)workspace_recipe::mtp_attention_results<TextConfig>(layout, tokens);
         scratch(layout, ops::gqa_attention_workspace_capacity_bytes(
-                            TextConfig::query_heads, plan.kv_dtype, envelope, 1, tokens, tokens));
+                            TextConfig::query_heads, plan.kv_dtype, envelope, 1, tokens, tokens,
+                            plan.ram_kv.gpu_tokens != 0));
         (void)workspace_recipe::mtp_post_attention<TextConfig>(layout, tokens);
         scratch(layout, Variant::mtp_post_mixer_workspace_capacity_bytes(plan.weights_profile, plan.tp, tokens, tokens));
     };
@@ -393,7 +432,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         matrix(layout, DType::I32, 3, 1);
         matrix(layout, DType::BF16, TextConfig::query_size, 1);
         scratch(layout, ops::gqa_attention_workspace_capacity_bytes(
-                            TextConfig::query_heads, plan.kv_dtype, text_envelope, 1, 1, 1));
+                            TextConfig::query_heads, plan.kv_dtype, text_envelope, 1, 1, 1,
+                            plan.ram_kv.gpu_tokens != 0));
         matrix(layout, DType::BF16, TextConfig::hidden, 1);
         matrix(layout, DType::BF16, TextConfig::hidden, 1);
         scratch(layout, Variant::mtp_post_mixer_workspace_capacity_bytes(plan.weights_profile, plan.tp, 1, 1));
@@ -544,9 +584,21 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 (void)workspace_recipe::mtp_attention_results<TextConfig>(layout, tokens);
                 scratch(layout, ops::gqa_attention_workspace_capacity_bytes(
                                     TextConfig::query_heads, plan.kv_dtype, text_envelope, batch,
-                                    width, width));
-                (void)workspace_recipe::mtp_post_attention<TextConfig>(layout, tokens);
-                scratch(layout, Variant::mtp_post_mixer_workspace_capacity_bytes(plan.weights_profile, plan.tp, tokens, tokens));
+                                    width, width, plan.ram_kv.gpu_tokens != 0));
+                {
+                    auto tail = layout.scope();
+                    (void)workspace_recipe::mtp_post_attention<TextConfig>(layout, tokens);
+                    scratch(layout, Variant::mtp_post_mixer_workspace_capacity_bytes(
+                                        plan.weights_profile, plan.tp, tokens, tokens));
+                }
+                if (plan.tp == 4 && width == 5 && batch == 8) {
+                    auto tail = layout.scope();
+                    matrix(layout, DType::BF16, TextConfig::hidden, batch);
+                    matrix(layout, DType::BF16, TextConfig::query_size / plan.tp, batch);
+                    (void)workspace_recipe::mtp_post_attention<TextConfig>(layout, batch);
+                    scratch(layout, Variant::mtp_post_mixer_workspace_capacity_bytes(
+                                        plan.weights_profile, plan.tp, batch, batch));
+                }
             };
 
             WorkspaceLayoutBuilder alignment;
@@ -576,6 +628,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     matrix(layout, DType::BF16, DFlashConfig::feature_rows, tokens);
                 }
                 (void)workspace_recipe::dflash_context<DFlashConfig>(layout, tokens);
+                if (tokens >= 3 && tokens <= 8) {
+                    auto image = layout.scope();
+                    matrix(layout, DType::FP16, DFlashConfig::feature_rows, tokens);
+                }
                 {
                     auto layer = layout.scope();
                     (void)workspace_recipe::dflash_context_layer<DFlashConfig>(layout, tokens);
@@ -589,6 +645,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 {
                     auto attention = layout.scope();
                     (void)workspace_recipe::dflash_attention<DFlashConfig>(layout, tokens);
+                    if (tokens >= 3 && tokens <= 8) {
+                        auto image = layout.scope();
+                        matrix(layout, DType::FP16, DFlashConfig::hidden, tokens);
+                    }
                     scratch(layout,
                             std::max(ops::swa_workspace_capacity_bytes({0, plan.capacity}, width,
                                                                        width, batch),
@@ -599,6 +659,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     auto mlp = layout.scope();
                     (void)workspace_recipe::dflash_mlp<DFlashConfig>(layout, tokens);
                     matrix(layout, DType::BF16, 2 * DFlashConfig::intermediate, tokens);
+                    if (plan.tp == 4) {
+                        matrix(layout, DType::BF16, DFlashConfig::intermediate, tokens);
+                        matrix(layout, DType::BF16, DFlashConfig::intermediate / 2, tokens);
+                    }
+                    if (tokens >= 3 && tokens <= 8) {
+                        auto image = layout.scope();
+                        matrix(layout, DType::FP16, DFlashConfig::intermediate, tokens);
+                    }
                 }
                 matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
                 matrix(layout, DType::BF16, DFlashConfig::hidden, drafts * batch);
@@ -617,7 +685,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         (shard + ops::kDFlashSelectorTile - 1) / ops::kDFlashSelectorTile;
                     matrix(layout, DType::I64, 16 * parts, drafts * batch); // local partial
                     matrix(layout, DType::I64, 16, drafts * batch);          // local keys
-                    matrix(layout, DType::I64, 16, 2 * drafts * batch);      // gathered keys
+                    matrix(layout, DType::I64, 16 * plan.tp, drafts * batch); // gathered keys
                     matrix(layout, DType::I64, 16, drafts * batch);          // merged keys
                 } else {
                     matrix(layout, DType::I64,
@@ -635,6 +703,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 const std::int32_t aggregate = verify * batch;
                 WorkspaceLayoutBuilder target;
                 matrix(target, DType::BF16, TextConfig::hidden, aggregate);
+                tp_call_roots(target, aggregate, aggregate);
                 target_body(target, aggregate, aggregate, qwen3_6::TextPhase::Verify,
                             GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
                 const std::size_t accept =
@@ -658,7 +727,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                              out.dflash_context, out.dflash_round, out.vision_encode});
     if (plan.ram_kv.gpu_tokens != 0) {
         // Each attention invocation holds its remapped I32 positions across the existing Op.
-        const std::size_t extra = ((std::max(chunk_u32, plan.draft_window + 1U) * 4ULL + 255) /
+        const auto position_count = std::max(chunk_u32, (plan.draft_window + 1U) * plan.max_concurrency);
+        const std::size_t extra = ((position_count * 4ULL + 255) /
                                   256 + 1) * 256;
         out.text_prefill += extra;
         out.ordinary_round += extra;
@@ -682,26 +752,30 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
     }
     if (options.volta_long_attention &&
         (TextConfig::query_heads != 24 || device.sm() != 70 || (options.tp != 2 && options.tp != 4) || options.pp != 1 ||
-         options.kv_cache != KvCacheStorage::Int8Group64 || options.ram_kv.gpu_tokens != 0 ||
-         options.speculative.backend == SpeculativeBackend::DFlash)) {
-        throw std::invalid_argument("Volta long attention requires SM70 27B TP2/TP4 Text/None/MTP (Vision on TP2 only) with complete INT8 KV");
+         options.kv_cache != KvCacheStorage::Int8Group64 || options.ram_kv.gpu_tokens != 0)) {
+        throw std::invalid_argument("Volta long attention requires SM70 27B TP2/TP4 with complete INT8 KV");
     }
     if (options.ram_kv.gpu_tokens != 0) {
         if constexpr (TextConfig::query_heads != 24) {
             throw std::invalid_argument("RAM KV is supported only by the 27B package");
         }
-        if (options.tp > 2 || options.max_concurrency != 1 || options.enable_vision ||
+        if (options.tp > 2 || (options.max_concurrency > 1 && (options.tp != 2 || options.pp != 1)) ||
+            (options.enable_vision && (options.vision_device != VisionDevice::Cpu || options.pp != 1)) ||
             options.speculative.backend == SpeculativeBackend::DFlash || device.sm() != 70) {
-            throw std::invalid_argument("RAM KV requires SM70 TP1/TP2, one Text/MTP request");
+            throw std::invalid_argument("RAM KV requires SM70 TP1/TP2 None/MTP; concurrency and CPU Vision require PP1");
         }
+        const auto minimum = RamKvOptions::minimum_window(options.prefill_chunk,
+            options.pp == 2 ? options.pipeline_chunks : 1U);
         if (options.ram_kv.gpu_tokens % kPagedKVPageSize != 0 ||
-            options.ram_kv.gpu_tokens < options.prefill_chunk * (options.pp == 2 ? options.pipeline_chunks : 1U) + 8192 ||
-            options.ram_kv.gpu_tokens > options.max_context || options.ram_kv.budget_bytes == 0) {
-            throw std::invalid_argument("RAM KV GPU window must be page-aligned, at least prefill_chunk+8192, and no larger than max_context");
+            options.ram_kv.gpu_tokens < minimum ||
+            page_count(options.ram_kv.gpu_tokens) > page_count(options.max_context) ||
+            options.ram_kv.budget_bytes == 0) {
+            throw std::invalid_argument("RAM KV GPU cap must be page-aligned and between the prefill floor and rounded max_context");
         }
+        (void)options.ram_kv.resident_window(options.max_context, minimum);
         if (options.kv_capacity.mode != KvCapacityMode::Explicit ||
-            options.kv_capacity.explicit_tokens != options.ram_kv.gpu_tokens) {
-            throw std::invalid_argument("RAM KV requires kv_capacity equal to its GPU window");
+            options.kv_capacity.explicit_tokens != static_cast<std::uint64_t>(options.ram_kv.gpu_tokens) * options.max_concurrency) {
+            throw std::invalid_argument("RAM KV requires kv_capacity equal to GPU window times maximum concurrency");
         }
     }
     // This call is also where every rope-option rejection lives (unsupported variant, Vision,
@@ -721,7 +795,8 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
     }
     const std::uint32_t logical_pages = page_count(options.max_context);
     const std::uint32_t minimum_pages = options.ram_kv.gpu_tokens != 0
-        ? page_count(options.ram_kv.gpu_tokens) : std::max(logical_pages, options.max_concurrency);
+        ? page_count(options.ram_kv.gpu_tokens) * options.max_concurrency
+        : std::max(logical_pages, options.max_concurrency);
     const std::uint64_t maximum_pages64 =
         options.ram_kv.gpu_tokens != 0 ? minimum_pages :
         static_cast<std::uint64_t>(options.max_concurrency) * logical_pages;
@@ -745,6 +820,9 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
     default:
         throw std::invalid_argument("unknown kv_capacity policy");
     }
+    if (options.speculative.adaptive_mtp && options.speculative.backend != SpeculativeBackend::Mtp) {
+        throw std::invalid_argument("adaptive drafts require the MTP backend");
+    }
     switch (options.speculative.backend) {
     case SpeculativeBackend::None:
         if (options.speculative.draft_tokens != 0 ||
@@ -763,6 +841,9 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
         if (kMaximumDFlashDraftTokens == 0) {
             throw std::invalid_argument("DFlash is not supported by this target");
         }
+        if (options.tp == 4 && options.max_concurrency != 1) {
+            throw std::invalid_argument("TP4 DFlash requires one active request");
+        }
         if (options.speculative.draft_tokens == 0 ||
             options.speculative.draft_tokens > kMaximumDFlashDraftTokens) {
             throw std::invalid_argument("DFlash draft window must be in [1," +
@@ -775,17 +856,6 @@ std::uint32_t validate_target_options(DeviceContext& device, const EngineOptions
     }
     if (options.tp != 1 && options.tp != 2 && options.tp != 4) {
         throw std::invalid_argument("tensor-parallel width must be 1, 2 or 4");
-    }
-    if (options.tp > 1) {
-        // MTP and DFlash2 have explicit split schedules. Vision encodes on the primary rank and
-        // replicates the composed residual to the peer (see TextContext::prefill_impl_tp2);
-        // the TP4 route does not carry Vision.
-        if (options.tp == 4 && options.enable_vision) {
-            throw std::invalid_argument("--tp 4 does not support Vision");
-        }
-    }
-    if (options.tp == 4 && options.speculative.backend == SpeculativeBackend::DFlash) {
-        throw std::invalid_argument("--tp 4 does not support DFlash");
     }
     if (device.sm() != 70 && device.sm() != 86 && device.sm() != 89 && device.sm() != 120) {
         throw std::invalid_argument("Qwen3.6 family runtime requires a registered CUDA target");
@@ -812,6 +882,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency     = inputs.max_concurrency;
     impl->prefill_chunk       = inputs.prefill_chunk;
     impl->draft_window        = inputs.draft_window;
+    impl->adaptive_mtp        = inputs.adaptive_mtp;
     impl->speculative_backend = inputs.speculative_backend;
     impl->proposal_head       = inputs.proposal_head;
     impl->features            = inputs.features;
@@ -827,6 +898,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->ram_kv              = inputs.ram_kv;
     impl->prefix_cache_tokens = inputs.prefix_cache_tokens;
     impl->volta_long_attention = inputs.volta_long_attention;
+    impl->esp_projection      = inputs.esp_projection;
     impl->kv_dtype            = inputs.kv_dtype;
     impl->kv_quant_group      = inputs.kv_quant_group;
     impl->persistent          = persistent_layout(*impl);
@@ -840,7 +912,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         };
         add_archive(impl->persistent.decoder.text_kv);
         if (impl->persistent.decoder.mtp_kv) { add_archive(*impl->persistent.decoder.mtp_kv); }
-        if (archive * inputs.tp * inputs.pp > inputs.ram_kv.budget_bytes) {
+        if (archive * inputs.tp * inputs.pp * inputs.max_concurrency > inputs.ram_kv.budget_bytes) {
             throw std::invalid_argument("packed RAM KV archive exceeds configured host budget");
         }
     }
@@ -893,12 +965,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     return ((final_visible <= 4096 ? 12ULL : 82ULL) + 12ULL) * kMiB;
                 },
                 "MTP graph allowance");
-            impl->graph_allowance_bytes = checked_mul(per_batch_allowance, impl->max_concurrency,
+            const auto graph_batches = impl->max_concurrency + (impl->adaptive_mtp ? 1U : 0U);
+            impl->graph_allowance_bytes = checked_mul(per_batch_allowance, graph_batches,
                                                       "MTP exact-b graph allowance");
         } else {
             const auto class_allowance = [&](std::uint32_t batch_size) {
                 const auto profiles =
-                    dflash_graph_profiles(impl->capacity, impl->draft_window, batch_size);
+                    dflash_graph_profiles(impl->capacity, impl->draft_window, batch_size,
+                                          impl->volta_long_attention);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) {
@@ -951,6 +1025,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .prefill_chunk       = std::min(options.prefill_chunk, options.max_context),
         .draft_window        = options.speculative.draft_tokens,
         .speculative_backend = options.speculative.backend,
+        .adaptive_mtp        = options.speculative.adaptive_mtp,
         .kv_dtype       = options.kv_cache == KvCacheStorage::BFloat16 ? DType::BF16 : DType::I8,
         .kv_quant_group = options.kv_cache == KvCacheStorage::BFloat16 ? 0 : qwen3_6::kKvQuantGroup,
         .proposal_head  = options.speculative.proposal_head,
@@ -969,10 +1044,12 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         .ram_kv         = options.ram_kv,
         .prefix_cache_tokens = options.prefix_cache_tokens,
         .volta_long_attention = options.volta_long_attention,
+        .esp_projection = options.esp_projection,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = inputs.ram_kv.gpu_tokens != 0
-        ? page_count(inputs.ram_kv.gpu_tokens) : std::max(logical_pages, inputs.max_concurrency);
+        ? page_count(inputs.ram_kv.gpu_tokens) * inputs.max_concurrency
+        : std::max(logical_pages, inputs.max_concurrency);
     const std::uint64_t maximum_pages64 =
         inputs.ram_kv.gpu_tokens != 0 ? minimum_pages :
         static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;

@@ -6,6 +6,7 @@
 #include "ops/linear/fp8/fp8_block.h"
 #include "ops/linear/fp8/fp8_volta_qpn_gemm.cuh"
 #include "ops/linear/nvfp4/nvfp4_cutlass_sm70.h"
+#include "ops/linear/nvfp4/nvfp4_volta_batch.cuh"
 #include "ops/linear/nvfp4/nvfp4_volta_qpn_gemm.cuh"
 
 #include <algorithm>
@@ -41,8 +42,14 @@ std::size_t attn_input_volta_tp4_workspace_bytes(QType type, std::int32_t tokens
         throw std::invalid_argument("SM70 TP4 attention: invalid profile");
     }
     if (tokens < kWideTokens) {
+        if (type == QType::NVFP4 && tokens == 8) {
+            WorkspaceLayoutBuilder layout;
+            (void)layout.alloc(DType::FP16, {5120, tokens});
+            return layout.peak_bytes(1);
+        }
         return type == QType::NVFP4
-            ? nvfp4_volta_qpn_precast_workspace_bytes(kRows, 5120, tokens) : 0;
+            ? std::max(nvfp4_volta_qpn_precast_workspace_bytes(kRows, 5120, tokens),
+                       nvfp4_volta_batch_workspace_bytes(kRows, 5120, tokens)) : 0;
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {kRows, tokens}, 256);
@@ -73,6 +80,15 @@ void attn_input_volta_tp4_launch(const Tensor& x, const Weight& weight, Tensor& 
         mtp_split_attn_in(projected, q, k, g, v, stream);
         return;
     }
+    if (weight.qtype == QType::NVFP4 && weight.layout == QuantLayout::VoltaQpnPrepacked &&
+        nvfp4_volta_batch_supported(kRows, 5120, tokens)) {
+        if (!workspace) { throw std::invalid_argument("SM70 TP4 batch attention requires workspace"); }
+        const HeadLocalOutput output{static_cast<__nv_bfloat16*>(query.data),
+            static_cast<__nv_bfloat16*>(key.data), static_cast<__nv_bfloat16*>(gate.data),
+            static_cast<__nv_bfloat16*>(value.data)};
+        launch_nvfp4_volta_batch_output(x, weight, output, kRows, *workspace, stream);
+        return;
+    }
     // One pass over each small-T weight tile, with a fused head-local store. No BF16
     // intermediate or separate section-copy kernels, and no private device allocation.
     for (int begin = 0; begin < tokens; begin += 32) {
@@ -84,7 +100,23 @@ void attn_input_volta_tp4_launch(const Tensor& x, const Weight& weight, Tensor& 
             static_cast<__nv_bfloat16*>(gate.data) + begin * kQueryRows,
             static_cast<__nv_bfloat16*>(value.data) + begin * kKvRows};
         if (weight.qtype == QType::NVFP4) {
-            if (workspace && nvfp4_volta_qpn_precast_supported(kRows, 5120, width)) {
+            if ((width == 5 || width == 6 || width == 8) && workspace && weight.volta_fp32_scale &&
+                weight.layout == QuantLayout::VoltaQpnPrepacked) {
+                auto scope = workspace->scope();
+                Tensor image = input;
+                if (input.dtype == DType::BF16) {
+                    image = workspace->alloc(DType::FP16, {5120, width});
+                    nvfp4_volta_qpn_cast_activation(input, image, stream);
+                }
+                nvfp4_volta_qpn_prepacked_kernel<1, 8, 2, HeadLocalOutput, half,
+                                                 false, true, false, true, 4, 16>
+                    <<<kRows / 16, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t*>(weight.qdata),
+                        static_cast<const std::uint8_t*>(weight.scales),
+                        static_cast<const half*>(image.data), kRows, 5120, width,
+                        1.0F / weight.weight_scale_divisor, output);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (workspace && nvfp4_volta_qpn_precast_supported(kRows, 5120, width)) {
                 launch_nvfp4_volta_qpn_with_precast_output(
                     input, weight, output, kRows, *workspace, stream);
             } else {

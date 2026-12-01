@@ -1,13 +1,16 @@
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_swiglu.h"
 
 #include "ops/input_projection_test_common.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
+#include "ops/attn_input_proj/volta_tp4.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 
+#include <cuda_fp16.h>
 #include <iostream>
 
 using namespace ninfer;
@@ -50,17 +53,18 @@ int exercise(bool attention, int tp) {
     cudaStream_t stream;
     cuda_check(cudaStreamCreate(&stream), "projection test stream");
     int failures = 0;
-    for (const int tokens : {1, 3, 4, 5, 6, 8, 9, 32, 33, 127, 128, 129}) {
-        const auto x_host = make_bf16_activation(5120, tokens, 449U + tokens);
+    for (const int tokens : {1, 3, 4, 5, 6, 7, 8, 9, 10, 16, 17, 20, 32, 33, 40, 41, 64,
+                             127, 128, 129}) {
+        auto x_host = make_bf16_activation(5120, tokens, 449U + tokens);
         auto device_x = to_device_bf16(x_host);
         Tensor x(device_x.p, DType::BF16, {5120, tokens});
         const auto prefix = std::string(attention ? "NVFP4 attention" : "NVFP4 GDN") +
             " TP" + std::to_string(tp) + " T=" + std::to_string(tokens);
-        const auto capacity = tp == 2
+        const auto capacity = tp > 1
             ? (attention ? ops::attn_input_proj_column_parallel_workspace_capacity_bytes(
-                               QType::NVFP4, ops::LinearPolicy::A16Only, tokens, tokens, 2)
+                               QType::NVFP4, ops::LinearPolicy::A16Only, tokens, tokens, tp)
                          : ops::gdn_input_proj_column_parallel_workspace_capacity_bytes(
-                               QType::NVFP4, ops::LinearPolicy::A16Only, tokens, tokens, 2))
+                               QType::NVFP4, ops::LinearPolicy::A16Only, tokens, tokens, tp))
             : attention
             ? ops::attn_input_proj_workspace_capacity_bytes(
                     QType::NVFP4, n, 5120, ops::LinearPolicy::A16Only, tokens, tokens)
@@ -73,7 +77,10 @@ int exercise(bool attention, int tp) {
                 gate(q_rows, tokens), value(kv_rows, tokens);
             auto q = query.tensor(), k = key.tensor(), g = gate.tensor(), v = value.tensor();
             auto invoke = [&] {
-                if (tp == 2) {
+                if (tp == 4) {
+                    ops::detail::attn_input_volta_tp4_launch(
+                        x, weight, q, g, k, v, &workspace, stream);
+                } else if (tp == 2) {
                     // Qualify the real shard kernel directly against the same mathematical
                     // oracle; the split suite separately checks the public two-device wrapper.
                     ops::detail::nvfp4_attn_input_sm70_launch(
@@ -85,6 +92,13 @@ int exercise(bool attention, int tp) {
             };
             invoke();
             cuda_synchronize(stream);
+            const auto verify = [&] {
+                return check(prefix + " q", query, native, 0, q_rows, x_host, tokens) +
+                    check(prefix + " k", key, native, q_rows, kv_rows, x_host, tokens) +
+                    check(prefix + " gate", gate, native, q_rows + kv_rows, q_rows, x_host, tokens) +
+                    check(prefix + " v", value, native, 2 * q_rows + kv_rows, kv_rows, x_host, tokens);
+            };
+            failures += verify();
             // Capture the same public route using exactly its declared scratch capacity.
             cudaGraph_t graph;
             cudaGraphExec_t exec;
@@ -92,12 +106,42 @@ int exercise(bool attention, int tp) {
             invoke();
             cuda_check(cudaStreamEndCapture(stream, &graph), "finish input capture");
             cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate input");
+            x_host = make_bf16_activation(5120, tokens, 1741U + tokens);
+            const auto changed = bf16_bits(x_host);
+            device_x.copy_from_host(changed.data(), changed.size() * sizeof(std::uint16_t));
             cuda_check(cudaGraphLaunch(exec, stream), "replay input");
             cuda_synchronize(stream);
-            failures += check(prefix + " q", query, native, 0, q_rows, x_host, tokens);
-            failures += check(prefix + " k", key, native, q_rows, kv_rows, x_host, tokens);
-            failures += check(prefix + " gate", gate, native, q_rows + kv_rows, q_rows, x_host, tokens);
-            failures += check(prefix + " v", value, native, 2 * q_rows + kv_rows, kv_rows, x_host, tokens);
+            failures += verify();
+            if (tp == 4 && tokens == 5 && fp32_scale) {
+                const auto expected_q = query.values(), expected_k = key.values();
+                const auto expected_gate = gate.values(), expected_v = value.values();
+                DeviceBuffer image_storage(x.bytes());
+                Tensor image(image_storage.p, DType::FP16, {5120, tokens});
+                cudaGraph_t image_graph;
+                cudaGraphExec_t image_exec;
+                cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                           "capture FP16 attention input");
+                ops::detail::attn_input_volta_tp4_launch(image, weight, q, g, k, v,
+                                                        &workspace, stream);
+                cuda_check(cudaStreamEndCapture(stream, &image_graph), "finish FP16 input capture");
+                cuda_check(cudaGraphInstantiate(&image_exec, image_graph, nullptr, nullptr, 0),
+                           "instantiate FP16 input");
+                std::vector<__half> image_host(x_host.size());
+                for (std::size_t i = 0; i < x_host.size(); ++i) {
+                    image_host[i] = __float2half_rn(x_host[i]);
+                }
+                image_storage.copy_from_host(image_host.data(), image.bytes());
+                cuda_check(cudaGraphLaunch(image_exec, stream), "replay FP16 attention input");
+                cuda_synchronize(stream);
+                failures += verify();
+                if (expected_q != query.values() || expected_k != key.values() ||
+                    expected_gate != gate.values() || expected_v != value.values()) {
+                    std::cerr << prefix << ": FP16 input changed the projection\n";
+                    ++failures;
+                }
+                cuda_check(cudaGraphExecDestroy(image_exec), "destroy FP16 input exec");
+                cuda_check(cudaGraphDestroy(image_graph), "destroy FP16 input graph");
+            }
             cuda_check(cudaGraphExecDestroy(exec), "destroy input exec");
             cuda_check(cudaGraphDestroy(graph), "destroy input graph");
         } else {
@@ -105,7 +149,7 @@ int exercise(bool attention, int tp) {
             GuardedBf16Tensor projected(qkv_rows, tokens), z_out(z_rows, tokens);
             auto qkv = projected.tensor(), z = z_out.tensor();
             auto invoke = [&] {
-                if (tp == 2) {
+                if (tp > 1) {
                     ops::detail::nvfp4_gdn_input_sm70_launch(
                         x, weight, qkv, z, &workspace, stream);
                 } else {
@@ -115,16 +159,23 @@ int exercise(bool attention, int tp) {
             };
             invoke();
             cuda_synchronize(stream);
+            const auto verify = [&] {
+                return check(prefix + " qkv", projected, native, 0, qkv_rows, x_host, tokens) +
+                    check(prefix + " z", z_out, native, qkv_rows, z_rows, x_host, tokens);
+            };
+            failures += verify();
             cudaGraph_t graph;
             cudaGraphExec_t exec;
             cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture GDN input");
             invoke();
             cuda_check(cudaStreamEndCapture(stream, &graph), "finish GDN input capture");
             cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate GDN input");
+            x_host = make_bf16_activation(5120, tokens, 1747U + tokens);
+            const auto changed = bf16_bits(x_host);
+            device_x.copy_from_host(changed.data(), changed.size() * sizeof(std::uint16_t));
             cuda_check(cudaGraphLaunch(exec, stream), "replay GDN input");
             cuda_synchronize(stream);
-            failures += check(prefix + " qkv", projected, native, 0, qkv_rows, x_host, tokens);
-            failures += check(prefix + " z", z_out, native, qkv_rows, z_rows, x_host, tokens);
+            failures += verify();
             cuda_check(cudaGraphExecDestroy(exec), "destroy GDN input exec");
             cuda_check(cudaGraphDestroy(graph), "destroy GDN input graph");
         }
@@ -138,25 +189,25 @@ int exercise(bool attention, int tp) {
     return failures;
 }
 
-int exercise_down_projection() {
+int exercise_down_projection(int k = 8704) {
     qw::PatternedWeightOptions options;
     options.decorrelate_coordinates = true;
     options.weight_scale_divisor = 0.125F;
     options.input_scale_divisor = 3.5F;
-    DevicePackedWeight weight(qw::make_patterned_weight(QType::NVFP4, 5120, 8704, 461U, options),
+    DevicePackedWeight weight(qw::make_patterned_weight(QType::NVFP4, 5120, k, 461U, options),
                                true);
     cudaStream_t stream;
     cuda_check(cudaStreamCreate(&stream), "down projection test stream");
     int failures = 0;
-    for (const int tokens : {4, 5, 6}) {
-        const auto host = make_bf16_activation(8704, tokens, 467U + tokens);
+    for (const int tokens : {4, 5, 6, 7, 8}) {
+        const auto host = make_bf16_activation(k, tokens, 467U + tokens);
         auto device_input = to_device_bf16(host);
-        Tensor input(device_input.p, DType::BF16, {8704, tokens});
+        Tensor input(device_input.p, DType::BF16, {k, tokens});
         GuardedBf16Tensor result(5120, tokens);
         auto output = result.tensor();
         const auto view = profile(weight.view());
         const auto capacity = ops::linear_workspace_capacity_bytes(
-            QType::NVFP4, 5120, 8704, ops::LinearPolicy::A16Only, tokens, tokens);
+            QType::NVFP4, 5120, k, ops::LinearPolicy::A16Only, tokens, tokens);
         DeviceArena workspace(capacity);
         ops::linear(input, view, output, ops::LinearPolicy::A16Only, workspace, stream);
         cuda_synchronize(stream);
@@ -169,10 +220,10 @@ int exercise_down_projection() {
         cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate down");
         cuda_check(cudaGraphLaunch(executable, stream), "replay down");
         cuda_synchronize(stream);
-        const auto name = "NVFP4 TP2 down T=" + std::to_string(tokens);
+        const auto name = "NVFP4 down K=" + std::to_string(k) + " T=" + std::to_string(tokens);
         failures += result.verify_guards(name) + result.verify_fully_written(name) +
             compare(name, gather_rows(result.values(), 5120, 0, 5120, tokens),
-                    projection_oracle(weight.host, 0, 5120, host, 8704, tokens), kA16);
+                    projection_oracle(weight.host, 0, 5120, host, k, tokens), kA16);
         if (from_device<std::uint16_t>(output.data, 5120 * tokens) != expected) { ++failures; }
         cuda_check(cudaGraphExecDestroy(executable), "destroy down executable");
         cuda_check(cudaGraphDestroy(graph), "destroy down graph");
@@ -183,8 +234,8 @@ int exercise_down_projection() {
     return failures;
 }
 
-int exercise_swiglu() {
-    constexpr int n = 8704, k = 5120;
+int exercise_swiglu(int n = 8704) {
+    constexpr int k = 5120;
     qw::PatternedWeightOptions options;
     options.decorrelate_coordinates = true;
     options.weight_scale_divisor = 0.125F;
@@ -193,7 +244,8 @@ int exercise_swiglu() {
     cudaStream_t stream;
     cuda_check(cudaStreamCreate(&stream), "SwiGLU test stream");
     int failures = 0;
-    for (const int tokens : {4, 5, 6}) {
+    const auto widths = n == 17408 ? std::vector<int>{5, 129} : std::vector<int>{4, 5, 6, 7, 8};
+    for (const int tokens : widths) {
         const auto host = make_bf16_activation(k, tokens, 487U + tokens);
         auto device_input = to_device_bf16(host);
         Tensor input(device_input.p, DType::BF16, {k, tokens});
@@ -201,7 +253,14 @@ int exercise_swiglu() {
         auto output = result.tensor();
         DeviceBuffer gate(sizeof(float) * n * tokens), activation(sizeof(std::uint16_t) * k * tokens);
         const auto view = profile(weight.view());
+        const auto capacity = n == 17408 ? ops::linear_swiglu_workspace_capacity_bytes(
+            QType::NVFP4, 2 * n, k, ops::LinearPolicy::A16Only, tokens, tokens) : 256;
+        DeviceArena workspace(std::max<std::size_t>(capacity, 256));
         auto invoke = [&] {
+            if (n == 17408) {
+                ops::linear_swiglu(input, view, output, ops::LinearPolicy::A16Only, workspace, stream);
+                return;
+            }
             ops::detail::nvfp4_linear_swiglu_qpn_split_launch(
                 input, view, output, static_cast<float*>(gate.p), activation.p, stream);
         };
@@ -216,7 +275,7 @@ int exercise_swiglu() {
         cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate SwiGLU");
         cuda_check(cudaGraphLaunch(executable, stream), "replay SwiGLU");
         cuda_synchronize(stream);
-        const auto name = "NVFP4 TP2 prepacked SwiGLU T=" + std::to_string(tokens);
+        const auto name = "NVFP4 prepacked SwiGLU N=" + std::to_string(n) + " T=" + std::to_string(tokens);
         std::vector<double> expected;
         for (const int row : sampled_rows(n, 17)) {
             for (int token = 0; token < tokens; ++token) {
@@ -358,15 +417,30 @@ int main(int argc, char** argv) {
     cudaDeviceProp props{};
     cuda_check(cudaGetDeviceProperties(&props, 0), "query projection device");
     if (props.major != 7 || props.minor != 0) { return 77; }
+    if (argc == 2 && std::string_view(argv[1]) == "--tp1") {
+        int failures = 0;
+        for (bool fast : {false, true}) {
+            fp32_scale = fast;
+            failures += exercise_down_projection(17408) + exercise_down_projection(6144) +
+                        exercise_swiglu(17408) + exercise(true, 1) + exercise(false, 1);
+        }
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--record") {
         return exercise_conv_record() ? 1 : 0;
     }
+    const bool tp4 = argc == 2 && std::string_view(argv[1]) == "--tp4";
+    if (argc != 1 && !tp4) { return 2; }
     int failures = 0;
     for (bool selected : {false, true}) {
         fp32_scale = selected;
         std::cout << "NVFP4 FP32 epilogue=" << selected << '\n';
-        failures += exercise(true, 1) + exercise(false, 1) + exercise(true, 2) + exercise(false, 2)
-            + exercise_down_projection() + exercise_swiglu() + exercise_conv_record();
+        if (tp4) {
+            failures += exercise(true, 4) + exercise(false, 4);
+        } else {
+            failures += exercise(true, 1) + exercise(false, 1) + exercise(true, 2) + exercise(false, 2)
+                + exercise_down_projection() + exercise_swiglu() + exercise_conv_record();
+        }
     }
     std::cout << (failures ? "FAIL" : "OK") << " NVFP4 SM70 input projections\n";
     return failures ? 1 : 0;

@@ -36,7 +36,8 @@ inline constexpr std::uint32_t kGqaAttentionMaximumVisibleKeys = 1048576;
 struct GqaExecutionEnvelope {
     std::uint32_t min_visible_keys = 0;
     std::uint32_t max_visible_keys = 0;
-    // Optional SM70 12|2 INT8 single/five-query implementation profile. Full key domain.
+    // Optional SM70 12|2 / 6|1 INT8 complete-history profile. TP2 also admits
+    // one-traversal seven/eight-query verification; softmax/PV association changes.
     bool volta_long_attention = false;
 };
 
@@ -128,6 +129,18 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                    const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
                    PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+
+// A1 followed by an elementwise sigmoid gate. Gate has the same BF16 shape and
+// layout as q. Attention is rounded to BF16 before the FP32 multiply, and the
+// gated output is rounded to BF16 again. Invalid columns remain zero.
+// An optional GPU I32 scalar limits the returned attention to that column.
+// All licensed K/V still append and all other output columns are zero.
+// This optional route covers SM70 TP4 masked B1 W5 with long INT8-G64 KV.
+void gqa_attention_gated(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
+                         const Tensor& positions, const Tensor& valid_columns,
+                         const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
+                         GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
+                         cudaStream_t stream, const Tensor* selected_column = nullptr);
 
 /**
  * A2: perform only the cache-write part of A1. k/v are contiguous BF16 `[256,4|2,T]` (a 2-head
