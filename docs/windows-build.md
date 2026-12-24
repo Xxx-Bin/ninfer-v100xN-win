@@ -106,6 +106,12 @@ decision, not a build one.
 | Plan move operations | `targets/qwen3_6/impl/runtime/api_impl.h` spells out the four plan types' move constructor and move assignment. MSVC does not emit an out-of-line defaulted specialization the defining translation unit never odr-uses, so `= default` leaves them undefined at link time; GCC emits weak definitions and hides the problem. |
 | CuTe conformance | `ops/launcher/gqa_attention_volta_splitd.cu` compiles with `-Xcompiler=/permissive`. Its layout helpers are accepted by GCC but rejected by MSVC's conforming two-phase lookup ("Layout: template argument for template parameter T must be a type"). Scoped to that one file. |
 | Host memory admission | `check_host_memory` uses `GlobalMemoryStatusEx().ullAvailPhys` instead of `/proc/meminfo`'s `MemAvailable`; the 1 GiB headroom threshold is unchanged. |
+| Vision preprocessing | `media/decode/vision_patches.cpp` now backs `smart_resize_image`/`smart_resize_video`, `resize_bicubic` and `write_vision_patch_pair` for the Qwen3.6 and Qwen4 frontends. It has no FFmpeg dependency and is compiled into the stub-media decode library as well. |
+| WebP probe | Upstream's optional libwebp probe runs behind `find_package(PkgConfig QUIET)`: the Windows media path resolves FFmpeg/libcurl through `find_package(FFMPEG)`/`find_package(CURL)`, not pkg-config. |
+| Host test binary16 | MSVC 14.38 lacks the C++23 `_Float16` type used by the new host test oracles. `tests/ops/op_tester.h` defines a two-byte `HostFloat16` with IEEE binary16 round-to-nearest-even conversions and aliases `_Float16` only under MSVC; GCC/Clang keep the native type. |
+| Ngram hash test | `tests/ops/test_ngram_hash.cpp` evaluates exact unsigned 64-bit products per the Op contract instead of `__int128`. |
+| Selected attention `fmax` | `gqa_attention_selected.cu` casts the double partial maximum to `Acc` before `fmax`; mixed float/double operands otherwise select the host `std::fmax` template inside device code on MSVC/nvcc. |
+| Qwen4 verifier spin | `text_decoder.cpp` treats `_M_X64` like `__x86_64__` for `_mm_pause()`, preserving the wait-loop hint under MSVC. |
 
 ## 5. Smoke test
 
@@ -132,20 +138,20 @@ product defect.
 
 ## 6. Verified state
 
-Full build succeeds with MSVC 14.38 / CUDA 12.8 / Windows SDK 10.0.19041 in `build-win-32`:
+The latest verification (2026-12-24, upstream v0.4.2 merge adding Qwen4) is the GitHub Actions
+`build-windows` run on `windows-2022`: media enabled (`NINFER_STUB_MEDIA=OFF`), `sm_70`, portable
+CUDA 12.8, `publish=false`. Configure, compile and link `ninfer` and `ninfer-serve`, FFmpeg and
+libcurl DLL staging, release-archive packaging, and the archive round-trip verification all pass.
+This is a compile-and-package gate; CI runs no GPU execution, smoke test or numerical check.
 
-- `apps/ninfer.exe` (392 MB) and `apps/ninfer-serve.exe` (393 MB) link.
-- 145 executables produced in total, including the whole host test suite.
-- `ninfer.exe` starts and prints its usage banner, so the static CRT + static cudart link is sound.
-
-Nothing has been executed on the GPU yet. Load, decode, prefill, serving, TP2/TP4 collectives and
-the vision path are unverified on Windows — that is the next gate, and it needs an artifact plus
-two V100s in TCC mode.
+Earlier stub-media host verification with MSVC 14.38 / CUDA 12.8 / Windows SDK 10.0.19041 in
+`build-win-32` produced `ninfer.exe` and `ninfer-serve.exe` plus the full host test suite, and
+`scripts\windows\smoke.cmd` passed (usage banner, 9 host tests with 8 passing and 1 skipped by
+design, plus `--gpu` device enumeration). Nothing has been executed on a GPU yet: load, decode,
+prefill, serving, TP2/TP4 collectives and the vision path remain unverified on Windows.
 
 Notes on the build itself:
 
-- `scripts\windows\smoke.cmd` returns PASS: usage banner, 9 host tests (8 pass, 1 skipped by
-  design), and `--gpu` device enumeration.
 - `BUILD_TESTING` ends up `ON` even though this tree defaults it to `OFF`: CUTLASS's
   `FetchContent_MakeAvailable` pulls in `CTest`, which sets it. Configure with
   `-DBUILD_TESTING=OFF` to skip the test tree.
@@ -157,12 +163,15 @@ Notes on the build itself:
 
 Known gaps:
 
-- Media is stubbed in the trees this host built (`NINFER_STUB_MEDIA=ON`). The media path is wired
-  for Windows — `decode.cpp` and `acquire.cpp` compile under MSVC against FFmpeg 8.1 and libcurl
-  8.11.1, `acquire.cpp` uses Winsock and `ws2_32` — and CI builds that configuration, but no media
-  build has been run on the cards yet.
+- Local host trees keep media stubbed (`NINFER_STUB_MEDIA=ON`); CI builds and packages the
+  media-enabled configuration. Neither has been exercised on cards yet. The JPEG regression in
+  `test_media_decode` expects real FFmpeg decoding and is not part of the stub-media smoke subset.
+- Qwen4 tests that need checkpoints or `NINFER_QWEN4_SOURCE` fixtures are not run by CI; the new
+  frontend test also requires the media decoder.
 - TP4 has no Windows precedent (the sibling port validated TP2 only).
 - The CPU vision tower runs on the portable sgemm, so vision latency will not match Linux numbers.
+- ESP vector loading in `serve/generation_service.cpp` still opens `esp_vectors_path` as a narrow
+  `std::string`; non-ASCII paths on Windows are not guaranteed there, unlike artifact paths.
 - `tests/test_model_residency_real.cpp` uses `create_symlink`, which needs Developer Mode or an
   elevated shell on Windows.
 
