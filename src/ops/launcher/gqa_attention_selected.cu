@@ -253,7 +253,7 @@ __global__ void merge_attention(const double* partial,A16* output,int heads) {
     const int head=blockIdx.x,token=blockIdx.y,d=threadIdx.x;
     const double* in=partial+(static_cast<std::int64_t>(token)*heads+head)*splits*record;
     Acc maximum=-CUDART_INF;
-    for(int s=0;s<splits;++s)maximum=fmax(maximum,in[s*record+256]);
+    for(int s=0;s<splits;++s)maximum=fmax(maximum,static_cast<Acc>(in[s*record+256]));
     Acc numerator=0;double denominator=0;
     for(int s=0;s<splits;++s){
         const double sum=in[s*record+257];

@@ -52,7 +52,7 @@
 #include <bit>
 #include <numeric>
 #include <type_traits>
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
@@ -2966,7 +2966,7 @@ public:
             for(int poll=0;poll<64;++poll){
                 const unsigned word=publication.load(std::memory_order_acquire);
                 if((word>>1)==epoch)return 4+static_cast<int>(word&1U);
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
                 _mm_pause();
 #endif
             }
