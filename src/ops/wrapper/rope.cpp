@@ -88,9 +88,9 @@ void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
         }
         return;
     }
-    if (axes == 1 && head_dim == 128 && rotary_dim == 128) { return; }
+    if (head_dim == 128 && (rotary_dim == 64 || (axes == 1 && rotary_dim == 128))) { return; }
     if (head_dim != kTextHeadDim || rotary_dim > kTextHeadDim) {
-        throw std::invalid_argument("rope: Text mode requires D256 or one-dimensional D128/R128");
+        throw std::invalid_argument("rope: Text mode requires D256, D128/R64 or one-dimensional D128/R128");
     }
     if (axes == 3 && rotary_dim != 64) {
         throw std::invalid_argument("rope: 3-D Text MRoPE requires rotary_dim=64");
@@ -120,9 +120,10 @@ void require_frequency_override(const RopeFrequencyOverride& frequency, int axes
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
           const RopeFrequencyOverride& frequency, cudaStream_t stream) {
     require_common(positions, rotary_dim, theta);
-    if (q.dtype != DType::BF16 || k.dtype != DType::BF16) {
-        throw std::invalid_argument("rope: q/k must be BF16");
-    }
+    const bool half=q.dtype==DType::FP16 && k.dtype==DType::FP16 && positions.ne[1]!=2 &&
+        rotary_dim==64 && (q.ne[0]==128 || q.ne[0]==256) && frequency.inv_frequency==nullptr;
+    if(!half && (q.dtype!=DType::BF16 || k.dtype!=DType::BF16))
+        throw std::invalid_argument("rope: q/k dtype is outside the registered A16 profile");
     (void)numel_allow_zero(positions, "positions");
     const std::int64_t q_numel = numel_allow_zero(q, "q");
     (void)numel_allow_zero(k, "k");
@@ -146,7 +147,9 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
           const RopeFrequencyOverride& frequency, cudaStream_t stream) {
     require_common(positions, rotary_dim, theta);
-    if (x.dtype != DType::BF16) { throw std::invalid_argument("rope: tensor must be BF16"); }
+    const bool half=x.dtype==DType::FP16 && positions.ne[1]!=2 && rotary_dim==64 &&
+        (x.ne[0]==128 || x.ne[0]==256) && frequency.inv_frequency==nullptr;
+    if(!half && x.dtype!=DType::BF16)throw std::invalid_argument("rope: dtype is outside the registered A16 profile");
     (void)numel_allow_zero(positions, "positions");
     const std::int64_t x_numel  = numel_allow_zero(x, "tensor");
     const std::int32_t tokens   = x.ne[2];
@@ -209,17 +212,21 @@ void qk_rmsnorm_rope(const Tensor& q, const Tensor& k, const Tensor& q_weight,
                reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 &&
                t.ne[0] == 256 && t.ne[1] == heads && t.ne[2] == columns && t.ne[3] == 1;
     };
+    const bool tp_heads =
+        (matches(q, 6, tokens) && matches(k, 1, tokens) &&
+         matches(q_out, 6, tokens) && matches(k_out, 1, tokens)) ||
+        (matches(q, 12, tokens) && matches(k, 2, tokens) &&
+         matches(q_out, 12, tokens) && matches(k_out, 2, tokens));
     if (rotary_dim == 64 && frequency.inv_frequency == nullptr &&
         tokens >= 1 && (tokens <= 6 || tokens == 8) &&
         eps > 0.0F && std::isfinite(eps) && theta > 0.0F && std::isfinite(theta) &&
         positions.dtype == DType::I32 && positions.data && positions.is_contiguous() &&
         positions.ne[0] == tokens && positions.ne[1] == 1 &&
         positions.ne[2] == 1 && positions.ne[3] == 1 &&
-        matches(q, 6, tokens) && matches(k, 1, tokens) &&
-        matches(q_out, 6, tokens) && matches(k_out, 1, tokens) &&
+        tp_heads &&
         matches(q_weight, 1, 1) && matches(k_weight, 1, 1)) {
         if (image.data && !is_rope_r64_image(image, tokens)) {
-            throw std::invalid_argument("rope: invalid TP4 R64 image geometry");
+            throw std::invalid_argument("rope: invalid TP2/TP4 R64 image geometry");
         }
         detail::qk_rmsnorm_rope_tp4_launch(q, k, q_weight, k_weight, eps, positions, theta, image,
                                          q_out, k_out, stream);

@@ -28,6 +28,8 @@ struct Tp4PacketRowNormScratch {
 
 void gather_equal_columns_rank0_launch(const Tensor& destination, std::span<const Tensor> parts,
                                        int packs_per_shard, cudaStream_t stream);
+void broadcast_vector_tp4_launch(const Tensor& source,std::span<const Tensor> destinations,
+                                 cudaStream_t stream);
 void broadcast_i32_tp4_launch(const Tensor& source, std::span<const Tensor> destinations,
                               cudaStream_t stream);
 void allreduce_argmax_tp2_launch(std::span<const Tensor> values, std::span<const Tensor> indices,
@@ -62,7 +64,7 @@ void allreduce_projected_sum_rmsnorm(std::span<const Tensor> buffer,
 void allreduce_packet_rmsnorm_launch(const Tensor& input, const Tensor& output,
     const Tensor& weight, const Tensor& normalized, float eps, bool unit_offset,
     void* local_storage, void* peer_storage, std::size_t epoch_bytes, cudaStream_t stream,
-    bool published = false);
+    bool published = false, void* fp16_image = nullptr);
 // Finish the same packet protocol after a qualified projection epilogue has
 // published every contribution. Caller must use the same mailboxes/epoch domains.
 void allreduce_published_sum_rmsnorm_to(std::span<const Tensor> input,

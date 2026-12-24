@@ -11,8 +11,38 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
+
+// Packet carriers contain raw 16-bit words. Decode/round according to the
+// public tensor dtype; the transport and epoch protocol are shared.
+template<bool Fp16>__device__ __forceinline__ float2 packet_pair_values(__nv_bfloat162 value){
+    if constexpr(Fp16)return __half22float2(*reinterpret_cast<const __half2*>(&value));
+    else return __bfloat1622float2(value);
+}
+template<bool Fp16>__device__ __forceinline__ __nv_bfloat162 packet_pair_round(float low,float high){
+    if constexpr(Fp16){const auto value=__floats2half2_rn(low,high);return *reinterpret_cast<const __nv_bfloat162*>(&value);}
+    else return __floats2bfloat162_rn(low,high);
+}
+template<bool Fp16>__device__ __forceinline__ __nv_bfloat162 packet_pair_round(double low,double high){
+    if constexpr(Fp16){
+        const auto value=__halves2half2(__double2half(low),__double2half(high));
+        return *reinterpret_cast<const __nv_bfloat162*>(&value);
+    }else return packet_pair_round<false>(static_cast<float>(low),static_cast<float>(high));
+}
+template<bool Fp16>__device__ __forceinline__ float packet_scalar_value(__nv_bfloat16 value){
+    if constexpr(Fp16)return __half2float(*reinterpret_cast<const __half*>(&value));
+    else return __bfloat162float(value);
+}
+template<bool Fp16>__device__ __forceinline__ __nv_bfloat16 packet_scalar_round(float value){
+    if constexpr(Fp16){const auto rounded=__float2half_rn(value);return *reinterpret_cast<const __nv_bfloat16*>(&rounded);}
+    else return __float2bfloat16_rn(value);
+}
+template<bool Fp16>__device__ __forceinline__ __nv_bfloat16 packet_scalar_round(double value){
+    if constexpr(Fp16){const auto rounded=__double2half(value);return *reinterpret_cast<const __nv_bfloat16*>(&rounded);}
+    else return packet_scalar_round<false>(static_cast<float>(value));
+}
 
 // A small metadata image is published by one origin kernel after joining every
 // destination's prior consumer. Completion is joined before any source/output reuse.
@@ -24,6 +54,17 @@ __global__ void broadcast_i32_tp4_kernel(const int* source, int* first, int* sec
     first[i] = value;
     second[i] = value;
     third[i] = value;
+    __threadfence_system();
+}
+
+// Aligned raw words preserve every BF16 payload, including signed zeros/NaNs.
+// Event joins retire all previous destination consumers before this push.
+__global__ void broadcast_vector_tp4_kernel(const uint4* source,uint4* first,
+    uint4* second,uint4* third,int packs){
+    const int at=blockIdx.x*blockDim.x+threadIdx.x;
+    if(at>=packs)return;
+    const uint4 value=source[at];
+    first[at]=value;second[at]=value;third[at]=value;
     __threadfence_system();
 }
 
@@ -76,7 +117,7 @@ __global__ void allreduce_argmax_tp4_kernel(
 // Completing epoch e requires the peer to have produced e, so neither rank can
 // recycle e+2 before the peer has consumed/cleared e. The pitch and block-to-offset
 // mapping are fixed across calls, including different message sizes.
-template <bool HostMapped = false>
+template <bool HostMapped = false,bool Fp16 = false>
 __global__ void allreduce_packet_sum_kernel(const Bf16x8Pack* source, Bf16x8Pack* output,
                                             Bf16x8Pack* local, Bf16x8Pack* peer,
                                             unsigned* epochs, int packs, int epoch_packs) {
@@ -115,8 +156,8 @@ __global__ void allreduce_packet_sum_kernel(const Bf16x8Pack* source, Bf16x8Pack
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            a.pair[j] = __floats2bfloat162_rn(__low2float(a.pair[j]) + __low2float(b.pair[j]),
-                                            __high2float(a.pair[j]) + __high2float(b.pair[j]));
+            a.pair[j] = packet_pair_round<Fp16>(packet_pair_values<Fp16>(a.pair[j]).x + packet_pair_values<Fp16>(b.pair[j]).x,
+                                            packet_pair_values<Fp16>(a.pair[j]).y + packet_pair_values<Fp16>(b.pair[j]).y);
         }
         store_vec(output + i, a);
         allreduce_packet_store(local + offset, empty);
@@ -175,7 +216,7 @@ __device__ __forceinline__ void allreduce_packet_sum4_publish(
     }
 }
 
-template <int Rank, bool Published = false, bool AddResidual = false, bool KeepFp32 = false>
+template <int Rank, bool Published = false, bool AddResidual = false, bool KeepFp32 = false,bool Fp16 = false>
 __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
     const Bf16x8Pack* buffer, Bf16x8Pack* storage0, Bf16x8Pack* storage1,
     Bf16x8Pack* storage2, Bf16x8Pack* storage3, Bf16x8Pack* local_storage,
@@ -199,21 +240,27 @@ __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
                                           i, epoch, channel_packs);
     }
     // Consume ranks in the public 0,1,2,3 order while retaining only one
-    // incoming pack. This is the same FP32 association as the four-pack
-    // reduction, with materially lower register pressure on SM70.
+    // incoming pack. BF16 keeps the qualified FP32 association. FP16 retains
+    // every finite contribution in an exact double sum before rounding once.
     const Bf16x8Pack first =
         allreduce_packet_sum4_receive<Rank, 0>(value, local_storage, base, channel_packs);
-    float sums[8];
+    using Sum=std::conditional_t<Fp16,double,float>;
+    Sum sums[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        sums[2 * j] = __low2float(first.pair[j]);
-        sums[2 * j + 1] = __high2float(first.pair[j]);
+        sums[2 * j] = packet_pair_values<Fp16>(first.pair[j]).x;
+        sums[2 * j + 1] = packet_pair_values<Fp16>(first.pair[j]).y;
     }
     const auto add_source = [&](const Bf16x8Pack next) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            sums[2 * j] = __fadd_rn(sums[2 * j], __low2float(next.pair[j]));
-            sums[2 * j + 1] = __fadd_rn(sums[2 * j + 1], __high2float(next.pair[j]));
+            if constexpr(Fp16){
+                sums[2*j]+=static_cast<double>(packet_pair_values<true>(next.pair[j]).x);
+                sums[2*j+1]+=static_cast<double>(packet_pair_values<true>(next.pair[j]).y);
+            }else{
+                sums[2*j]=__fadd_rn(sums[2*j],packet_pair_values<false>(next.pair[j]).x);
+                sums[2*j+1]=__fadd_rn(sums[2*j+1],packet_pair_values<false>(next.pair[j]).y);
+            }
         }
     };
     add_source(allreduce_packet_sum4_receive<Rank, 1>(value, local_storage, base, channel_packs));
@@ -240,7 +287,7 @@ __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        value.pair[j] = __floats2bfloat162_rn(sums[2 * j], sums[2 * j + 1]);
+        value.pair[j] = packet_pair_round<Fp16>(sums[2 * j], sums[2 * j + 1]);
     }
     if constexpr (Rank != 0) {
         allreduce_packet_store(local_storage + base, empty);
@@ -285,7 +332,7 @@ __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_scattered(
     return value;
 }
 
-template <int Rank, bool Published = false>
+template <int Rank, bool Published = false,bool Fp16 = false>
 __global__ __launch_bounds__(kAllreduceTp4PacketThreads, 2)
 void allreduce_packet_sum4_kernel(Bf16x8Pack* buffer,
     Bf16x8Pack* storage0, Bf16x8Pack* storage1, Bf16x8Pack* storage2,
@@ -297,7 +344,7 @@ void allreduce_packet_sum4_kernel(Bf16x8Pack* buffer,
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned epoch = epochs[blockIdx.x] & 1U;
     if (i < packs) {
-        const auto value = allreduce_packet_sum4_value<Rank, Published>(buffer, storage0, storage1,
+        const auto value = allreduce_packet_sum4_value<Rank, Published,false,false,Fp16>(buffer, storage0, storage1,
             storage2, storage3, local_storage, i, epoch, channel_packs);
         store_vec(buffer + i, value);
     }
@@ -477,75 +524,107 @@ __global__ __launch_bounds__(640, 1) void allreduce_packet_sum4_residual_norm_ke
     }
 }
 
-// Shares the packet route's fixed 256-pair epoch domains. Each complete D5120
-// row owns ten domains, so fused/unfused and different-width calls may interleave.
-template <RmsEpilogue Epilogue, bool Published = false>
-__global__ void allreduce_packet_rmsnorm_5120_kernel(
-    const __nv_bfloat162* source, __nv_bfloat162* sum_output,
-    const __nv_bfloat162* weight, __nv_bfloat162* norm_output,
-    unsigned* local, unsigned* peer, unsigned* epochs, int epoch_pairs, float eps) {
-    constexpr int Block = 512, Pairs = 2560, Width = 5120;
-    const int row = blockIdx.x, tid = threadIdx.x;
-    __nv_bfloat162 values[5];
+// Shares the packet route's fixed 64-pack (256-pair) epoch domains. Each complete D5120
+// row owns 640 Bf16x8Packs across ten domains, so 640 threads handle one entire row with
+// zero loop iterations and 128-bit vectorized PCIe polling/clearing + optional direct FP16
+// or dual BF16+FP16 output.
+template <RmsEpilogue Epilogue, bool Published = false, bool Fp16Only = false,
+          bool DualOutput = false>
+__global__ __launch_bounds__(640, 2) void allreduce_packet_rmsnorm_5120_kernel(
+    const Bf16x8Pack* source, Bf16x8Pack* sum_output,
+    const Bf16x8Pack* weight, Bf16x8Pack* norm_output, Bf16x8Pack* fp16_image,
+    Bf16x8Pack* local, Bf16x8Pack* peer, unsigned* epochs, int epoch_packs, float eps) {
+    static_assert(!Fp16Only || !DualOutput);
+    constexpr int PacksPerRow = 640;
+    constexpr int Width       = 5120;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int idx  = row * PacksPerRow + tid;
+    const unsigned epoch = epochs[idx / 64] & 1U;
+    const int offset = static_cast<int>(epoch) * epoch_packs + idx;
+
+    // Issue norm-weight and local-input loads before waiting on peer PCIe packet.
+    const Bf16x8Pack w = load_vec<Bf16x8Pack>(weight + tid);
+    Bf16x8Pack own     = load_vec<Bf16x8Pack>(source + idx);
+    if constexpr (!Published) {
+        Bf16x8Pack pub = own;
+        auto* pub_bits = reinterpret_cast<std::uint16_t*>(&pub);
 #pragma unroll
-    for (int k = 0; k < 5; ++k) {
-        const int i = row * Pairs + tid + k * Block;
-        const unsigned epoch = epochs[i / 256] & 1U;
-        values[k] = source[i];
-        if constexpr (!Published) {
-            unsigned bits = *reinterpret_cast<unsigned*>(&values[k]);
-            if ((bits & 65535) == 65535) { bits = (bits & 0xffff0000) | 0x7fc0; }
-            if ((bits >> 16) == 65535) { bits = (bits & 0xffff) | 0x7fc00000; }
-            auto* address = peer + epoch * epoch_pairs + i;
-            asm volatile("st.volatile.global.u32 [%0],%1;"
-                         : : "l"(address), "r"(bits) : "memory");
+        for (int j = 0; j < 8; ++j) {
+            if (pub_bits[j] == 0xffffU) { pub_bits[j] = 0x7fc0U; }
+        }
+        allreduce_packet_store(peer + offset, pub);
+    }
+
+    const Bf16x8Pack incoming = allreduce_packet_wait(local + offset);
+    const uint4 sentinel{0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
+    allreduce_packet_store(local + offset, *reinterpret_cast<const Bf16x8Pack*>(&sentinel));
+
+    __shared__ __nv_bfloat162 shared_sum[2560];
+    __shared__ float warp_sums[16], inv_shared;
+    Bf16x8Pack summed;
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const auto a = __bfloat1622float2(own.pair[pair]);
+        const auto b = __bfloat1622float2(incoming.pair[pair]);
+        summed.pair[pair] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+        shared_sum[tid * 4 + pair] = summed.pair[pair];
+    }
+    store_vec(sum_output + idx, summed);
+    __syncthreads();
+
+    // Preserve exact 512-thread strided FP32 reduction order matching ops::rmsnorm(5120).
+    if (tid < 512) {
+        float sq = 0.0F;
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const auto v = __bfloat1622float2(shared_sum[tid + k * 512]);
+            sq += v.x * v.x + v.y * v.y;
+        }
+        sq = ops::warp_reduce_sum(sq);
+        if (lane == 0) { warp_sums[warp] = sq; }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float x = tid < 16 ? warp_sums[lane] : 0.0F;
+        const float reduced = ops::warp_reduce_sum<16>(x);
+        if (tid == 0) { inv_shared = rsqrtf(reduced / static_cast<float>(Width) + eps); }
+    }
+    if (tid < 10) { epochs[row * 10 + tid] ^= 1U; }
+    __syncthreads();
+
+    const float inv = inv_shared;
+    Bf16x8Pack rounded, image;
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const auto v  = __bfloat1622float2(summed.pair[pair]);
+        const auto wt = __bfloat1622float2(w.pair[pair]);
+        rounded.pair[pair] = __floats2bfloat162_rn(
+            rmsnorm_epilogue<Epilogue>(v.x, inv, wt.x, 0.0F),
+            rmsnorm_epilogue<Epilogue>(v.y, inv, wt.y, 0.0F));
+        if constexpr (Fp16Only || DualOutput) {
+            const auto rep = __bfloat1622float2(rounded.pair[pair]);
+            const auto h2  = __floats2half2_rn(rep.x, rep.y);
+            image.pair[pair] = *reinterpret_cast<const __nv_bfloat162*>(&h2);
         }
     }
-    float sum = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 5; ++k) {
-        const int i = row * Pairs + tid + k * Block;
-        const unsigned epoch = epochs[i / 256] & 1U;
-        unsigned bits;
-        const auto* address = local + epoch * epoch_pairs + i;
-        do {
-            asm volatile("ld.volatile.global.u32 %0,[%1];" : "=r"(bits) : "l"(address));
-        } while ((bits & 65535) == 65535 || (bits >> 16) == 65535);
-        const auto a = __bfloat1622float2(values[k]);
-        const auto b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&bits));
-        values[k] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
-        sum_output[i] = values[k];
-        const auto v = __bfloat1622float2(values[k]);
-        sum += v.x * v.x + v.y * v.y;
-        auto* empty = local + epoch * epoch_pairs + i;
-        asm volatile("st.volatile.global.u32 [%0],%1;"
-                     : : "l"(empty), "r"(0xffffffff) : "memory");
-    }
-    __shared__ float warp_sums[16], inv_shared;
-    const float reduced = ops::block_reduce_sum<Block>(sum, warp_sums);
-    if (tid == 0) { inv_shared = rsqrtf(reduced / float(Width) + eps); }
-    __syncthreads();
-    if (tid < 10) { epochs[row * 10 + tid] ^= 1U; }
-#pragma unroll
-    for (int k = 0; k < 5; ++k) {
-        const int i = tid + k * Block;
-        const auto v = __bfloat1622float2(values[k]);
-        const auto w = __bfloat1622float2(weight[i]);
-        norm_output[row * Pairs + i] = __floats2bfloat162_rn(
-            rmsnorm_epilogue<Epilogue>(v.x, inv_shared, w.x, 0.0F),
-            rmsnorm_epilogue<Epilogue>(v.y, inv_shared, w.y, 0.0F));
-    }
+    store_vec(norm_output + idx, Fp16Only ? image : rounded);
+    if constexpr (DualOutput) { store_vec(fp16_image + idx, image); }
 }
 
+template<bool Fp16 = false>
 __global__ void allreduce_peer_sum_scalar_kernel(const __nv_bfloat16* local,
                                                 const __nv_bfloat16* peer,
                                                 __nv_bfloat16* output, std::int64_t count) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) {
-        output[i] = __float2bfloat16_rn(__bfloat162float(local[i]) + __bfloat162float(peer[i]));
+        output[i] = packet_scalar_round<Fp16>(packet_scalar_value<Fp16>(local[i]) + packet_scalar_value<Fp16>(peer[i]));
     }
 }
 
+template<bool Fp16 = false>
 __global__ void allreduce_peer_sum_packed_kernel(const Bf16x8Pack* local,
                                                 const Bf16x8Pack* peer,
                                                 Bf16x8Pack* output, std::int64_t packs) {
@@ -555,14 +634,15 @@ __global__ void allreduce_peer_sum_packed_kernel(const Bf16x8Pack* local,
     const auto b = load_vec<Bf16x8Pack>(peer + i);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        a.pair[j] = __floats2bfloat162_rn(__low2float(a.pair[j]) + __low2float(b.pair[j]),
-                                        __high2float(a.pair[j]) + __high2float(b.pair[j]));
+        a.pair[j] = packet_pair_round<Fp16>(packet_pair_values<Fp16>(a.pair[j]).x + packet_pair_values<Fp16>(b.pair[j]).x,
+                                        packet_pair_values<Fp16>(a.pair[j]).y + packet_pair_values<Fp16>(b.pair[j]).y);
     }
     store_vec(output + i, a);
 }
 
 // Fixed global rank order is essential: rotating the association per destination
 // would produce different replicated residuals once there are more than two ranks.
+template<bool Fp16 = false>
 __global__ void allreduce_sum4_scalar_kernel(const __nv_bfloat16* a,
                                             const __nv_bfloat16* b,
                                             const __nv_bfloat16* c,
@@ -570,13 +650,15 @@ __global__ void allreduce_sum4_scalar_kernel(const __nv_bfloat16* a,
                                             __nv_bfloat16* output, std::int64_t count) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) {
-        float sum = __bfloat162float(a[i]) + __bfloat162float(b[i]);
-        sum += __bfloat162float(c[i]);
-        sum += __bfloat162float(d[i]);
-        output[i] = __float2bfloat16_rn(sum);
+        using Sum=std::conditional_t<Fp16,double,float>;
+        Sum sum = static_cast<Sum>(packet_scalar_value<Fp16>(a[i])) + packet_scalar_value<Fp16>(b[i]);
+        sum += packet_scalar_value<Fp16>(c[i]);
+        sum += packet_scalar_value<Fp16>(d[i]);
+        output[i] = packet_scalar_round<Fp16>(sum);
     }
 }
 
+template<bool Fp16 = false>
 __global__ void allreduce_sum4_packed_kernel(const Bf16x8Pack* a, const Bf16x8Pack* b,
                                             const Bf16x8Pack* c, const Bf16x8Pack* d,
                                             Bf16x8Pack* output, std::int64_t packs) {
@@ -588,13 +670,14 @@ __global__ void allreduce_sum4_packed_kernel(const Bf16x8Pack* a, const Bf16x8Pa
     const auto dv = load_vec<Bf16x8Pack>(d + i);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        float low = __low2float(av.pair[j]) + __low2float(bv.pair[j]);
-        float high = __high2float(av.pair[j]) + __high2float(bv.pair[j]);
-        low += __low2float(cv.pair[j]);
-        high += __high2float(cv.pair[j]);
-        low += __low2float(dv.pair[j]);
-        high += __high2float(dv.pair[j]);
-        av.pair[j] = __floats2bfloat162_rn(low, high);
+        using Sum=std::conditional_t<Fp16,double,float>;
+        Sum low = static_cast<Sum>(packet_pair_values<Fp16>(av.pair[j]).x) + packet_pair_values<Fp16>(bv.pair[j]).x;
+        Sum high = static_cast<Sum>(packet_pair_values<Fp16>(av.pair[j]).y) + packet_pair_values<Fp16>(bv.pair[j]).y;
+        low += packet_pair_values<Fp16>(cv.pair[j]).x;
+        high += packet_pair_values<Fp16>(cv.pair[j]).y;
+        low += packet_pair_values<Fp16>(dv.pair[j]).x;
+        high += packet_pair_values<Fp16>(dv.pair[j]).y;
+        av.pair[j] = packet_pair_round<Fp16>(low, high);
     }
     store_vec(output + i, av);
 }

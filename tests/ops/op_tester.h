@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -36,6 +37,76 @@
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+// MSVC 14.38 does not implement the C++23 _Float16 type. The host test oracles only need its
+// exact 2-byte representation and round-to-nearest-even float conversions, so this value type
+// preserves those semantics while leaving the native _Float16 path unchanged on GCC/Clang.
+class HostFloat16 {
+public:
+    HostFloat16() noexcept = default;
+    HostFloat16(float value) noexcept : bits_(from_float(value)) {}
+    operator float() const noexcept { return to_float(bits_); }
+
+private:
+    static std::uint16_t from_float(float value) noexcept {
+        const std::uint32_t bits      = std::bit_cast<std::uint32_t>(value);
+        const std::uint16_t sign      = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+        const std::uint32_t magnitude = bits & 0x7fffffffu;
+        if (magnitude > 0x7f800000u) { // NaN: keep the leading payload bits and force quiet
+            return static_cast<std::uint16_t>(sign | 0x7e00u | ((magnitude >> 13) & 0x03ffu));
+        }
+        if (magnitude >= 0x7f800000u) { return static_cast<std::uint16_t>(sign | 0x7c00u); }
+        const std::uint32_t exponent = magnitude >> 23;
+        const std::uint32_t mantissa = magnitude & 0x007fffffu;
+        if (exponent < 102u) { return sign; }
+        if (exponent >= 113u) {
+            if (exponent > 142u) { return static_cast<std::uint16_t>(sign | 0x7c00u); }
+            std::uint32_t half             = ((exponent - 112u) << 10) | (mantissa >> 13);
+            const std::uint32_t remainder  = mantissa & 0x1fffu;
+            if (remainder > 0x1000u || (remainder == 0x1000u && (half & 1u))) { ++half; }
+            // Incrementing the largest finite value carries into 0x7c00 (infinity).
+            return static_cast<std::uint16_t>(sign | half);
+        }
+        const std::uint32_t significand = mantissa | 0x00800000u;
+        const unsigned shift            = 126u - exponent;
+        std::uint32_t half              = significand >> shift;
+        const std::uint32_t remainder   = significand & ((1u << shift) - 1u);
+        const std::uint32_t halfway     = 1u << (shift - 1u);
+        if (remainder > halfway || (remainder == halfway && (half & 1u))) { ++half; }
+        return static_cast<std::uint16_t>(sign | half);
+    }
+
+    static float to_float(std::uint16_t bits) noexcept {
+        const std::uint32_t sign = (static_cast<std::uint32_t>(bits) & 0x8000u) << 16;
+        const std::uint32_t exponent = (bits >> 10) & 0x1fu;
+        std::uint32_t mantissa = bits & 0x03ffu;
+        std::uint32_t result;
+        if (exponent == 0) {
+            if (mantissa == 0) {
+                result = sign;
+            } else {
+                unsigned shift = 0;
+                while ((mantissa & 0x0400u) == 0) {
+                    mantissa <<= 1;
+                    ++shift;
+                }
+                mantissa &= 0x03ffu;
+                result = sign | ((113u - shift) << 23) | (mantissa << 13);
+            }
+        } else if (exponent == 31u) {
+            result = sign | 0x7f800000u | (mantissa << 13);
+        } else {
+            result = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+        }
+        return std::bit_cast<float>(result);
+    }
+
+    std::uint16_t bits_ = 0;
+};
+static_assert(sizeof(HostFloat16) == 2 && std::is_trivially_copyable_v<HostFloat16>);
+using _Float16 = HostFloat16;
+#endif
 
 namespace ninfer::test {
 
