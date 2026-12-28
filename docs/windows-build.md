@@ -123,8 +123,8 @@ scripts\windows\smoke.cmd --gpu    :: additionally enumerates the devices
 Three stages, each fatal, exit code = number of failed stages:
 
 1. `ninfer.exe` with no arguments must print its usage banner **and** exit non-zero. That single
-   check proves the binary starts, the static CRT and static cudart are linked consistently, and
-   the argument path rejects an empty request.
+   check proves the binary starts, the static cudart and MSVC runtime imports resolve on the host,
+   and the argument path rejects an empty request.
 2. A host-only test subset through ctest: `public_api`, `artifact_reader`, `tensor_slice`,
    `kv_capacity`, `request_log`, `runtime_mechanisms`, `admission_policy`,
    `sharded_materialization`. Each of these touches neither a GPU nor an artifact, so the result
@@ -158,6 +158,9 @@ Notes on the build itself:
 - Link every target through `${NINFER_CUDART_TARGET}`, never `CUDA::cudart` directly. On Windows
   the former is the static runtime, and mixing the two aborts the link with LNK2005 for every
   runtime symbol.
+- The MSVC CRT stays dynamic (`/MD`): `ninfer.exe` imports `MSVCP140.dll`, `VCRUNTIME140.dll` and
+  `VCRUNTIME140_1.dll`. Target machines need the Visual C++ 2015-2022 x64 Redistributable; the
+  release archive bundles only the FFmpeg and libcurl DLLs.
 - Expect a `warning D9002: ignoring unknown option '/NODEFAULTLIB:LIBCMT'` per C compile; the flag
   is a link option reaching cl. Harmless, and it does apply at link time.
 

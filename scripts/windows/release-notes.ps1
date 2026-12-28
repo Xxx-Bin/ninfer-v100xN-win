@@ -36,14 +36,15 @@ $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHU
 
 # Single-quoted here-string: backticks stay literal, which is what the Markdown code spans need.
 $notes = @'
-Windows x64 build for two Tesla V100-SXM2 16 GB (`sm_70`), tensor-parallel `--tp 2`, with the media
-path enabled: `NINFER_STUB_MEDIA=OFF` - FFmpeg 8.1 image/video decode plus libcurl 8.11.1 URL
-acquisition, so `--vision` and `image_url`/`video_url` prompts work.
+Windows x64 build for Tesla V100-SXM2 16 GB (`sm_70`), tensor-parallel `--tp 2` and
+`--tp 4`, with the media path enabled: `NINFER_STUB_MEDIA=OFF` - FFmpeg 8.1 image/video decode
+plus libcurl 8.11.1 URL acquisition, so `--vision` and `image_url`/`video_url` prompts work. This
+build includes the upstream v0.4.2 Qwen4-35B-A3B merge.
 
 | | |
 |---|---|
 | Toolchain | MSVC 19.x (Visual Studio 2022), CUDA 12.8.61 (portable redist), CMake + Ninja |
-| Runtime | Static CRT and static cudart; no CUDA toolkit needed on the target machine |
+| Runtime | MSVC 2015-2022 x64 runtime DLLs (`MSVCP140`, `VCRUNTIME140`, `VCRUNTIME140_1`) plus static cudart; install the VC++ x64 redistributable and the NVIDIA driver; no CUDA toolkit needed |
 | Runner | `windows-2022`, `NINFER_BUILD_JOBS=4` |
 | Commit | `__COMMIT__` |
 | Run | __RUN_URL__
@@ -57,6 +58,11 @@ portable CUDA 12.8, FFmpeg 8.1, libcurl 8.11.1.
 The hosted runner has no GPU, so this run proves the tree configures, compiles, links and packages.
 It does **not** prove throughput or output: numerical checks, the `ctest` suite and the media
 fixtures are run on the V100 host against the archive this run produces.
+
+The archive bundles `ninfer.exe`, `ninfer-serve.exe`, the FFmpeg DLLs and `libcurl.dll`. Keep every
+DLL beside the executables. The MSVC runtime DLLs are not bundled: install the Microsoft Visual C++
+2015-2022 Redistributable (x64) on the target machine. Windows GPU execution has not been validated
+yet; this release is a compile-and-package deliverable.
 
 __BANNER__
 
