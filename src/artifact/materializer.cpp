@@ -456,7 +456,15 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
             }
         }
     }
-    if (ranges.empty()) { throw ArtifactError("materialization plan has no device tensors"); }
+    if (ranges.empty()) {
+        if (plan.host_objects.empty()) {
+            throw ArtifactError("materialization plan has no tensors");
+        }
+        // Host-only plans (for example the Qwen4 PLE override table) already copied every object
+        // into retained host storage above; there are no device copies to stage.
+        if (device_count > 1) { CUDA_CHECK(cudaSetDevice(devices[0]->device)); }
+        return out;
+    }
     // Destination ranges must stay disjoint *within* a device. The single-device path used to get
     // this from the source-range disjointness check below, which sharding had to drop (a
     // replicated object legitimately reads the same source twice). Check the destinations
