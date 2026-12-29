@@ -129,12 +129,16 @@ Three stages, each fatal, exit code = number of failed stages:
 
 1. `ninfer.exe` with no arguments must print its usage banner **and** exit non-zero. That single
    check proves the binary starts, the static cudart and MSVC runtime imports resolve on the host,
-   and the argument path rejects an empty request.
+   and the argument path rejects an empty request. The executable also imports `nvcuda.dll`
+   through the artifact materializer, so a host without the NVIDIA driver cannot even print the
+   banner; on such a machine the stage reports `skipped` instead of failing. Machines with a card
+   installed always run the real check.
 2. A host-only test subset through ctest: `public_api`, `artifact_reader`, `tensor_slice`,
-   `kv_capacity`, `request_log`, `runtime_mechanisms`, `admission_policy`,
-   `sharded_materialization`, `host_vision`. Each of these touches neither a GPU nor an artifact,
-   so the result is meaningful on a machine whose cards are busy. `host_vision` exercises the
-   portable `sgemm_` fallback used on Windows by the CPU Vision tower.
+   `kv_capacity`, `request_log`, `runtime_mechanisms`, `admission_policy`, `host_vision`. Each of
+   these touches neither a GPU nor an artifact, so the result is meaningful on a machine whose
+   cards are busy. `host_vision` exercises the CPU Vision tower (the OpenBLAS link in the media
+   build, or the portable `sgemm_` fallback in stub trees). `sharded_materialization` is excluded:
+   it imports the CUDA driver and only skips without a `.ninfer` artifact and a second device.
 3. `--gpu` only: `ninfer_device_test`, which enumerates devices without allocating.
 
 The script sets `TMP`/`TEMP` into the build tree and drops that directory to low integrity. Skip
@@ -144,11 +148,12 @@ product defect.
 
 ## 6. Verified state
 
-The latest verification (2026-12-24, upstream v0.4.2 merge adding Qwen4) is the GitHub Actions
-`build-windows` run on `windows-2022`: media enabled (`NINFER_STUB_MEDIA=OFF`), `sm_70`, portable
-CUDA 12.8, `publish=false`. Configure, compile and link `ninfer` and `ninfer-serve`, FFmpeg and
-libcurl DLL staging, release-archive packaging, and the archive round-trip verification all pass.
-This is a compile-and-package gate; CI runs no GPU execution, smoke test or numerical check.
+The `build-windows` job on `windows-2022` is media enabled (`NINFER_STUB_MEDIA=OFF`), `sm_70`,
+portable CUDA 12.8. It configures, compiles and links `ninfer` and `ninfer-serve`, builds the
+CPU-only host test subset, runs `scripts\windows\smoke.cmd` on the GPU-less runner (where the
+usage-banner stage reports `skipped` because `nvcuda.dll` is absent, and the host subset must
+pass), stages FFmpeg/libcurl/OpenBLAS DLLs, packages the release archive, and verifies the
+archive round-trip. No GPU execution or numerical check runs in CI.
 
 Earlier stub-media host verification with MSVC 14.38 / CUDA 12.8 / Windows SDK 10.0.19041 in
 `build-win-32` produced `ninfer.exe` and `ninfer-serve.exe` plus the full host test suite, and
@@ -166,7 +171,8 @@ Notes on the build itself:
   runtime symbol.
 - The MSVC CRT stays dynamic (`/MD`): `ninfer.exe` imports `MSVCP140.dll`, `VCRUNTIME140.dll` and
   `VCRUNTIME140_1.dll`. Target machines need the Visual C++ 2015-2022 x64 Redistributable; the
-  release archive bundles only the FFmpeg and libcurl DLLs.
+  release archive bundles the FFmpeg, libcurl and OpenBLAS DLLs. `ninfer.exe` additionally imports
+  `nvcuda.dll`, so it cannot start on a host without the NVIDIA driver, not even for `--help`.
 - Expect a `warning D9002: ignoring unknown option '/NODEFAULTLIB:LIBCMT'` per C compile; the flag
   is a link option reaching cl. Harmless, and it does apply at link time.
 

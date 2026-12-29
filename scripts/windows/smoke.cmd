@@ -45,19 +45,30 @@ set "TEMP=%SMOKE_TMP%"
 
 echo [1/3] ninfer.exe usage banner
 "%NINFER_BUILD_DIR%\apps\ninfer.exe" > "%SMOKE_TMP%\usage.txt" 2>&1
-if not errorlevel 1 goto :usage_no_failure
-rem A bare invocation with no model must fail; that failure is the expected outcome.
+set "USAGE_RC=%errorlevel%"
+rem A bare invocation with no model fails by design. Use string comparison: cmd's IF ERRORLEVEL
+rem treats negative (0xC000xxxx) status codes as below any positive threshold.
+if "%USAGE_RC%"=="0" goto :usage_no_failure
+rem ninfer.exe imports nvcuda.dll through the artifact materializer, so on a host without the
+rem NVIDIA driver even the usage banner cannot start. Report that honestly instead of failing a
+rem driverless build runner; a machine with a card installed takes the normal check below.
+if "%USAGE_RC%"=="-1073741515" (
+  if not exist "%SystemRoot%\System32\nvcuda.dll" goto :usage_no_driver
+)
 rem The banner names the executable by its full path, so match the model argument instead.
 findstr /c:"model.ninfer" "%SMOKE_TMP%\usage.txt" >nul
 if errorlevel 1 goto :usage_no_banner
-echo       ok: usage banner printed, exit code rejected the empty request
+echo       ok: usage banner printed, exit code %USAGE_RC% rejected the empty request
+goto :host_tests
+:usage_no_driver
+echo       skipped: nvcuda.dll is not installed here, so ninfer.exe cannot start without a driver
 goto :host_tests
 :usage_no_failure
 echo       FAIL: ninfer.exe accepted an invocation with no model
 set /a STAGES_FAILED+=1
 goto :host_tests
 :usage_no_banner
-echo       FAIL: no usage banner in the output
+echo       FAIL: no usage banner in the output (exit code %USAGE_RC%)
 type "%SMOKE_TMP%\usage.txt"
 set /a STAGES_FAILED+=1
 
@@ -66,7 +77,7 @@ echo [2/3] host test subset
 rem Tests that touch neither a GPU nor an artifact. A device test here would fail on a busy card,
 rem and an artifact test would need a .ninfer file, so both are deliberate exclusions.
 "%CTEST%" --test-dir "%NINFER_BUILD_DIR%" --output-on-failure ^
-  -R "public_api|artifact_reader|tensor_slice|kv_capacity|request_log|runtime_mechanisms|admission_policy|sharded_materialization|host_vision"
+  -R "public_api|artifact_reader|tensor_slice|kv_capacity|request_log|runtime_mechanisms|admission_policy|host_vision"
 if errorlevel 1 (
   echo       FAIL: host test subset
   set /a STAGES_FAILED+=1
