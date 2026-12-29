@@ -39,7 +39,9 @@ $notes = @'
 Windows x64 build for Tesla V100-SXM2 16 GB (`sm_70`), tensor-parallel `--tp 2` and
 `--tp 4`, with the media path enabled: `NINFER_STUB_MEDIA=OFF` - FFmpeg 8.1 image/video decode
 plus libcurl 8.11.1 URL acquisition, so `--vision` and `image_url`/`video_url` prompts work. This
-build includes the upstream v0.4.2 Qwen4-35B-A3B merge.
+build includes the upstream v0.4.2 Qwen4-35B-A3B merge and fixes the portable `sgemm_` fallback
+used by Windows CPU Vision, whose inverted A/B strides crashed the process on the first image
+upload with `--vision --vision-device cpu` (the TP2 path).
 
 | | |
 |---|---|

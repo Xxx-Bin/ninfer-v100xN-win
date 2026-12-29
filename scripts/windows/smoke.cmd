@@ -62,7 +62,7 @@ echo [2/3] host test subset
 rem Tests that touch neither a GPU nor an artifact. A device test here would fail on a busy card,
 rem and an artifact test would need a .ninfer file, so both are deliberate exclusions.
 "%CTEST%" --test-dir "%NINFER_BUILD_DIR%" --output-on-failure ^
-  -R "public_api|artifact_reader|tensor_slice|kv_capacity|request_log|runtime_mechanisms|admission_policy|sharded_materialization"
+  -R "public_api|artifact_reader|tensor_slice|kv_capacity|request_log|runtime_mechanisms|admission_policy|sharded_materialization|host_vision"
 if errorlevel 1 (
   echo       FAIL: host test subset
   set /a STAGES_FAILED+=1

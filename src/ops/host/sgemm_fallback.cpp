@@ -37,10 +37,10 @@ extern "C" void sgemm_(const char* transa, const char* transb, const int* m, con
     }
     if (scale_a == 0.0F || rows <= 0 || columns <= 0 || depth <= 0) { return; }
 
-    const std::ptrdiff_t stride_a_row = a_transposed ? 1 : *lda;
-    const std::ptrdiff_t stride_a_k   = a_transposed ? *lda : 1;
-    const std::ptrdiff_t stride_b_k   = b_transposed ? 1 : *ldb;
-    const std::ptrdiff_t stride_b_col = b_transposed ? *ldb : 1;
+    const std::ptrdiff_t stride_a_row = a_transposed ? *lda : 1;
+    const std::ptrdiff_t stride_a_k   = a_transposed ? 1 : *lda;
+    const std::ptrdiff_t stride_b_k   = b_transposed ? *ldb : 1;
+    const std::ptrdiff_t stride_b_col = b_transposed ? 1 : *ldb;
 
     for (int column = 0; column < columns; ++column) {
         float* destination = c + static_cast<std::ptrdiff_t>(column) * (*ldc);

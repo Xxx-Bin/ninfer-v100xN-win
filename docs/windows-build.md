@@ -127,8 +127,9 @@ Three stages, each fatal, exit code = number of failed stages:
    and the argument path rejects an empty request.
 2. A host-only test subset through ctest: `public_api`, `artifact_reader`, `tensor_slice`,
    `kv_capacity`, `request_log`, `runtime_mechanisms`, `admission_policy`,
-   `sharded_materialization`. Each of these touches neither a GPU nor an artifact, so the result
-   is meaningful on a machine whose cards are busy.
+   `sharded_materialization`, `host_vision`. Each of these touches neither a GPU nor an artifact,
+   so the result is meaningful on a machine whose cards are busy. `host_vision` exercises the
+   portable `sgemm_` fallback used on Windows by the CPU Vision tower.
 3. `--gpu` only: `ninfer_device_test`, which enumerates devices without allocating.
 
 The script sets `TMP`/`TEMP` into the build tree and drops that directory to low integrity. Skip
