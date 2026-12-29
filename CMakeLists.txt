@@ -144,11 +144,44 @@ if(NOT NINFER_STUB_MEDIA)
 endif()
 find_package(Threads REQUIRED)
 # BLAS backs one thing: the CPU vision tower's sgemm (src/ops/host/vision.cpp). Linux resolves it
-# from the system provider; a Windows host usually has none installed, so a miss is not fatal
-# there -- src/CMakeLists.txt then compiles the portable sgemm instead.
+# from the system provider; the Windows media build passes the bundled OpenBLAS root through
+# OPENBLAS_ROOT, and a host without it falls back to the portable single-threaded sgemm.
 set(BLA_SIZEOF_INTEGER 4)
 set(BLA_PREFER_PKGCONFIG ON)
 find_package(BLAS QUIET)
+if(WIN32 AND NOT BLAS_FOUND AND (DEFINED OPENBLAS_ROOT OR DEFINED ENV{OPENBLAS_ROOT}))
+  set(_openblas_dirs "")
+  if(DEFINED OPENBLAS_ROOT)
+    list(APPEND _openblas_dirs "${OPENBLAS_ROOT}")
+  endif()
+  if(DEFINED ENV{OPENBLAS_ROOT})
+    list(APPEND _openblas_dirs "$ENV{OPENBLAS_ROOT}")
+  endif()
+  # Accept either a flat package (bin/include/lib) or one nested top-level directory.
+  set(_openblas_search ${_openblas_dirs})
+  foreach(_dir IN LISTS _openblas_dirs)
+    file(GLOB _children LIST_DIRECTORIES true "${_dir}/*")
+    list(APPEND _openblas_search ${_children})
+  endforeach()
+  list(REMOVE_DUPLICATES _openblas_search)
+  find_path(OPENBLAS_INCLUDE_DIR NAMES cblas.h HINTS ${_openblas_search} PATH_SUFFIXES include)
+  find_library(OPENBLAS_LIBRARY NAMES openblas libopenblas HINTS ${_openblas_search} PATH_SUFFIXES lib)
+  if(OPENBLAS_INCLUDE_DIR AND OPENBLAS_LIBRARY)
+    add_library(BLAS::BLAS UNKNOWN IMPORTED)
+    set_target_properties(BLAS::BLAS PROPERTIES
+      IMPORTED_LOCATION "${OPENBLAS_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${OPENBLAS_INCLUDE_DIR}")
+    set(BLAS_FOUND TRUE)
+    set(BLAS_LIBRARIES "${OPENBLAS_LIBRARY}")
+    set(BLAS_INCLUDE_DIRS "${OPENBLAS_INCLUDE_DIR}")
+    get_filename_component(_openblas_prefix "${OPENBLAS_INCLUDE_DIR}" DIRECTORY)
+    get_filename_component(_openblas_lib_dir "${OPENBLAS_LIBRARY}" DIRECTORY)
+    file(GLOB NINFER_OPENBLAS_RUNTIME_DLLS
+      "${_openblas_prefix}/bin/*.dll" "${_openblas_lib_dir}/*.dll")
+    list(REMOVE_DUPLICATES NINFER_OPENBLAS_RUNTIME_DLLS)
+    message(STATUS "BLAS: using OpenBLAS (${OPENBLAS_LIBRARY})")
+  endif()
+endif()
 
 # --- Subdirectories ----------------------------------------------------------
 add_subdirectory(src)

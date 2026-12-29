@@ -1,12 +1,14 @@
 @echo off
 rem Fetch and build the media dependencies for a NINFER_STUB_MEDIA=OFF build:
 rem   _toolchain\media\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\   headers + import libraries
+rem   _toolchain\media\openblas\                                  prebuilt OpenBLAS (LP64 x64)
 rem   _toolchain\media\curl\                                      shared libcurl (Schannel)
-rem Both are development trees, not just runtimes: the linker and the compiler need the .lib/.h
+rem They are development trees, not just runtimes: the linker and the compiler need the .lib/.h
 rem files that the plain "ffmpeg.exe" and "curl.exe" downloads do not contain.
 rem
 rem Override the download locations when the upstream hosts are unreachable:
 rem   set NINFER_FFMPEG_URL=https://.../ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip
+rem   set NINFER_OPENBLAS_URL=https://.../OpenBLAS-0.3.34-x64.zip
 rem   set NINFER_CURL_URL=https://.../curl-8.11.1.tar.gz
 setlocal
 set "ROOT=%~dp0..\.."
@@ -25,12 +27,22 @@ set "TEMP=%MEDIA%\dep-tmp"
 if not exist "%TMP%" mkdir "%TMP%"
 
 if not defined NINFER_FFMPEG_URL set "NINFER_FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
+if not defined NINFER_OPENBLAS_URL set "NINFER_OPENBLAS_URL=https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.34/OpenBLAS-0.3.34-x64.zip"
 if not defined NINFER_CURL_URL set "NINFER_CURL_URL=https://curl.se/download/curl-8.11.1.tar.gz"
 
 if not exist "%MEDIA%\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\include\libavcodec\avcodec.h" (
   echo Downloading FFmpeg development build...
   curl.exe -fL --retry 3 -o "%MEDIA%\ffmpeg-dev.zip" "%NINFER_FFMPEG_URL%" || exit /b 1
   tar.exe -xf "%MEDIA%\ffmpeg-dev.zip" -C "%MEDIA%" || exit /b 1
+)
+
+rem OpenBLAS must be the LP64 x64 package (32-bit integer sgemm_ ABI, not x64-64 ILP64).
+dir /s /b "%MEDIA%\openblas" 2>nul | findstr /i /c:"\include\cblas.h" >nul
+if errorlevel 1 (
+  echo Downloading OpenBLAS x64 development build...
+  curl.exe -fL --retry 3 -o "%MEDIA%\openblas.zip" "%NINFER_OPENBLAS_URL%" || exit /b 1
+  if not exist "%MEDIA%\openblas" mkdir "%MEDIA%\openblas"
+  tar.exe -xf "%MEDIA%\openblas.zip" -C "%MEDIA%\openblas" || exit /b 1
 )
 
 if not exist "%MEDIA%\curl-8.11.1\CMakeLists.txt" (

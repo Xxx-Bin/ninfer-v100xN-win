@@ -12,7 +12,7 @@ scripts\windows\build-novcvars.cmd              :: full incremental build, -j2
 scripts\windows\build-novcvars.cmd -j2 ninfer_ops   :: one target
 
 scripts\windows\fetch_cuda_toolkit.py           :: portable CUDA 12.8 into _toolchain
-scripts\windows\fetch-media-deps.cmd            :: FFmpeg 8.1 + libcurl into _toolchain\media
+scripts\windows\fetch-media-deps.cmd            :: FFmpeg 8.1 + OpenBLAS + libcurl into _toolchain\media
 scripts\windows\configure-media.cmd             :: write build-win-media (media enabled)
 scripts\windows\build.cmd ninfer ninfer-serve   :: build that tree
 ```
@@ -50,8 +50,13 @@ cmake -S . -B build-win -G Ninja ^
 `NINFER_STUB_MEDIA=ON` removes the FFmpeg and libcurl dependencies: image and video input throw at
 runtime instead of decoding, libcurl URL acquisition throws as well, and external Vision cannot be
 configured at all. That keeps the whole
-product link graph buildable without a media toolchain. `-DFETCHCONTENT_SOURCE_DIR_CUTLASS` points
-CUTLASS at a pre-cloned checkout; without it, configure clones CUTLASS over the network.
+product link graph buildable without a media toolchain. The media-enabled scripts pass
+`-DOPENBLAS_ROOT` from the fetched prebuilt OpenBLAS (LP64 x64), so the CPU vision tower links a
+real BLAS instead of the portable fallback; the stub tree keeps the fallback. The media configure
+enables `BUILD_TESTING=ON` so CI can build the CPU-only smoke subset; normal builds still target
+only `ninfer` and `ninfer-serve`.
+`-DFETCHCONTENT_SOURCE_DIR_CUTLASS` points CUTLASS at a pre-cloned checkout; without it,
+configure clones CUTLASS over the network.
 
 ## 3. Host constraints that shaped the scripts
 
@@ -97,7 +102,7 @@ decision, not a build one.
 | Timestamps | `localtime_s(&tm, &t)` — MSVC reverses the POSIX argument order. |
 | Process id | `_getpid`. |
 | utf8proc | `UTF8PROC_STATIC=1`, otherwise the vendored header declares `dllimport` and the definition is rejected with C2491. |
-| BLAS | Optional. When `find_package(BLAS)` misses, `src/ops/host/sgemm_fallback.cpp` provides `sgemm_` for the CPU vision tower. It is single threaded: correctness is unaffected, CPU vision time is worse than with a tuned BLAS. |
+| BLAS | Optional. The media-enabled build links the fetched prebuilt OpenBLAS (LP64 x64) for `sgemm_`; its DLLs are staged next to the executables and packaged. When `find_package(BLAS)` misses, `src/ops/host/sgemm_fallback.cpp` provides a single-threaded fallback (correct, much slower) so stub trees still build. |
 | Media | `decode_stub_win.cpp` / `acquire_stub_win.cpp` under `NINFER_STUB_MEDIA`. |
 | External Vision | `external_vision_stub.cpp` under `NINFER_STUB_MEDIA`; `serve/external_vision.cpp` includes `<curl/curl.h>` unconditionally, so the stub keeps `external_vision_endpoint`/`describe_image` in the serving link graph. An empty `--vision-api-base-url` still returns an empty endpoint, which is the "external Vision disabled" signal `GenerationService` tests; setting the flag in a stub build fails at startup rather than silently degrading. |
 | Source charset | `/utf-8` for every language, not only tests. MSVC reads sources as the ANSI code page, which spams C4819 and, in `gqa_attention_volta_splitd.cu`, turns a Chinese comment line into invalid tokens ("expected an expression"). All 717 sources under `src`/`include`/`apps` verify as UTF-8. |
@@ -173,7 +178,8 @@ Known gaps:
 - Qwen4 tests that need checkpoints or `NINFER_QWEN4_SOURCE` fixtures are not run by CI; the new
   frontend test also requires the media decoder.
 - TP4 has no Windows precedent (the sibling port validated TP2 only).
-- The CPU vision tower runs on the portable sgemm, so vision latency will not match Linux numbers.
+- The CPU vision tower uses the portable fallback sgemm in stub trees; the media-enabled build
+  links OpenBLAS, so vision latency depends on the bundled BLAS build and host CPU.
 - ESP vector loading in `serve/generation_service.cpp` still opens `esp_vectors_path` as a narrow
   `std::string`; non-ASCII paths on Windows are not guaranteed there, unlike artifact paths.
 - `tests/test_model_residency_real.cpp` uses `create_symlink`, which needs Developer Mode or an

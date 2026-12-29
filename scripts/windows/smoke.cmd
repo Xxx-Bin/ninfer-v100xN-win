@@ -31,6 +31,10 @@ if not exist "%CTEST%" set "CTEST=ctest"
 
 if not exist "%NINFER_BUILD_DIR%\apps\ninfer.exe" goto :no_build
 
+rem Host tests link ninfer_host_ops, which links OpenBLAS in the media build. The runtime DLLs are
+rem staged next to the apps, so expose that directory to the test executables too.
+set "PATH=%NINFER_BUILD_DIR%\apps;%PATH%"
+
 rem A low-integrity directory is required: the test fixtures and every nvcc temporary go to TMP,
 rem and a medium-integrity temp directory is not writable for these processes.
 set "SMOKE_TMP=%NINFER_BUILD_DIR%-tmp"

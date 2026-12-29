@@ -39,9 +39,10 @@ $notes = @'
 Windows x64 build for Tesla V100-SXM2 16 GB (`sm_70`), tensor-parallel `--tp 2` and
 `--tp 4`, with the media path enabled: `NINFER_STUB_MEDIA=OFF` - FFmpeg 8.1 image/video decode
 plus libcurl 8.11.1 URL acquisition, so `--vision` and `image_url`/`video_url` prompts work. This
-build includes the upstream v0.4.2 Qwen4-35B-A3B merge and fixes the portable `sgemm_` fallback
-used by Windows CPU Vision, whose inverted A/B strides crashed the process on the first image
-upload with `--vision --vision-device cpu` (the TP2 path).
+build includes the upstream v0.4.2 Qwen4-35B-A3B merge, fixes the portable `sgemm_` fallback
+strides used by Windows CPU Vision (the TP2 path), and bundles OpenBLAS for the CPU vision tower
+so image encoding no longer runs on the single-threaded fallback. The CI gate now also builds and
+runs the CPU-only host test subset, including `ninfer_host_vision_test`.
 
 | | |
 |---|---|
@@ -61,10 +62,11 @@ The hosted runner has no GPU, so this run proves the tree configures, compiles, 
 It does **not** prove throughput or output: numerical checks, the `ctest` suite and the media
 fixtures are run on the V100 host against the archive this run produces.
 
-The archive bundles `ninfer.exe`, `ninfer-serve.exe`, the FFmpeg DLLs and `libcurl.dll`. Keep every
-DLL beside the executables. The MSVC runtime DLLs are not bundled: install the Microsoft Visual C++
-2015-2022 Redistributable (x64) on the target machine. Windows GPU execution has not been validated
-yet; this release is a compile-and-package deliverable.
+The archive bundles `ninfer.exe`, `ninfer-serve.exe`, the FFmpeg DLLs, `libcurl.dll` and the
+OpenBLAS runtime DLLs. Keep every DLL beside the executables. The MSVC runtime DLLs are not
+bundled: install the Microsoft Visual C++ 2015-2022 Redistributable (x64) on the target machine.
+Windows GPU execution has not been validated yet; this release is a compile-and-package
+deliverable.
 
 __BANNER__
 

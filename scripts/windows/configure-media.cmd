@@ -11,6 +11,7 @@ set "CMAKE=%ROOT%\.tools\venv\Scripts\cmake.exe"
 set "NINJA=%ROOT%\.tools\venv\Scripts\ninja.exe"
 set "MEDIA=%ROOT%\_toolchain\media"
 set "FFMPEG=%MEDIA%\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1"
+set "OPENBLAS=%MEDIA%\openblas"
 set "VCVARS="
 
 if not exist "%CMAKE%" set "CMAKE=cmake"
@@ -28,6 +29,12 @@ if not exist "%FFMPEG%\include\libavcodec\avcodec.h" (
 if not exist "%MEDIA%\curl\include\curl\curl.h" (
   echo Missing libcurl development tree at "%MEDIA%\curl"
   echo Run: _toolchain\media\build-curl.cmd
+  exit /b 1
+)
+dir /s /b "%OPENBLAS%" 2>nul | findstr /i /c:"\include\cblas.h" >nul
+if errorlevel 1 (
+  echo Missing OpenBLAS development tree at "%OPENBLAS%"
+  echo Run scripts\windows\fetch-media-deps.cmd
   exit /b 1
 )
 
@@ -65,7 +72,9 @@ if exist "%ROOT%\_toolchain\cutlass\CMakeLists.txt" (
   -DCMAKE_CUDA_COMPILER="%CUDA%\bin\nvcc.exe" ^
   -DCUDAToolkit_ROOT="%CUDA%" ^
   -DNINFER_STUB_MEDIA=OFF ^
+  -DBUILD_TESTING=ON ^
   -DFFMPEG_ROOT="%FFMPEG%" ^
+  -DOPENBLAS_ROOT="%OPENBLAS%" ^
   -DCMAKE_PREFIX_PATH="%MEDIA%\curl" ^
   %CUTLASS_SOURCE% ^
   %*
