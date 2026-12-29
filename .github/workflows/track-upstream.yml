@@ -158,11 +158,11 @@ jobs:
               --title "Upstream ${UP_SHORT} merged cleanly into ${BRANCH} but no PR was opened" \
               --body "<!-- upstream-sync-sha: ${UP_SHA} -->
 
-The merge applied cleanly and \`${BRANCH}\` is pushed, but \`gh pr create\` was refused. That is the repository setting, not the merge:
+          The merge applied cleanly and \`${BRANCH}\` is pushed, but \`gh pr create\` was refused. That is the repository setting, not the merge:
 
-Settings -> Actions -> General -> Workflow permissions -> **Allow GitHub Actions to create and approve pull requests**, and keep *Read and write permissions* selected.
+          Settings -> Actions -> General -> Workflow permissions -> **Allow GitHub Actions to create and approve pull requests**, and keep *Read and write permissions* selected.
 
-Then either re-run this workflow or open the pull request from \`${BRANCH}\` by hand."
+          Then either re-run this workflow or open the pull request from \`${BRANCH}\` by hand."
             exit 1
           }
 
