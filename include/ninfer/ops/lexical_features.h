@@ -17,6 +17,24 @@ namespace ninfer::ops {
 void lexical_embedding(const Tensor& pointers, int shard_rows, const Tensor& multiplier,
                        const Tensor& rows, Tensor& output, cudaStream_t stream);
 
+// 128 IQ4_NL table shards, each [shard_rows,72] bytes in C row order: four
+// consecutive 18-byte ggml IQ4_NL blocks per 128-value row. Each block is a
+// 2-byte little-endian IEEE FP16 scale followed by 16 packed nibble bytes.
+// pointers is device I64 [128] containing their device-accessible addresses;
+// I64 rows [16,T] -> BF16 or FP16 [2048,T]. Every row is in [0,128*shard_rows).
+// For table row r = rows[token*16 + d/128] and feature d in [0,2048):
+// f = d%128, block = f/32, within = f%32; the packed byte is qs[within&15],
+// the nibble is within<16 ? low : high, and the value is
+// kvalues_iq4nl[nibble] * scale with
+// kvalues_iq4nl = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}.
+// The block scale is the absolute scale (implicit multiplier 1). Output is
+// rounded to the output A16 type exactly like lexical_embedding. Shards may be
+// mapped host allocations accessible to this device; their owner keeps them
+// alive until stream completion. All views are contiguous and disjoint. No
+// state, allocation or workspace.
+void lexical_embedding_iq4nl(const Tensor& pointers, int shard_rows,
+                             const Tensor& rows, Tensor& output, cudaStream_t stream);
+
 // Normalized BF16 or FP16 key/query [2048,4,T], value [2048,T] -> [2048,4,T].
 // Keys may also be a stream-major view of contiguous [2048,T,4] storage.
 // For each stream s: a = sum_d(key[d,s]*query[d,s])/sqrt(2048),

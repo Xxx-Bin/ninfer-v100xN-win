@@ -157,7 +157,7 @@ private:
 }
 
 ModelView model_view(const ModelBindings& b,const artifact::MaterializedArtifact& image,int rank,
-                     ProjectionStorage storage){
+                     ProjectionStorage storage,const std::array<void*,128>* ple_override){
     if(rank<0 || rank>=b.ranks || image.device_count()!=b.ranks)
         throw std::invalid_argument("Qwen4 model view and materialized ranks disagree");
     Views view(image,rank,b.ranks);ModelView out;out.rank=rank;out.ranks=b.ranks;out.mtp=b.mtp;
@@ -222,8 +222,14 @@ ModelView model_view(const ModelBindings& b,const artifact::MaterializedArtifact
         else w.gdn=view.gdn(binding.gdn,storage);
     }
     auto& p=out.ple;
-    for(int shard=0;shard<128;++shard)p.shards[shard]=view.tensor(b.ple.shards[shard],
-        artifact::NumericFormat::FP8_E4M3FN,{128,Config::ple_shard_rows}).data;
+    if(ple_override!=nullptr){
+        p.shards=*ple_override;
+        p.decode=PleWeights::Decode::Iq4Nl;
+    }else{
+        for(int shard=0;shard<128;++shard)p.shards[shard]=view.tensor(b.ple.shards[shard],
+            artifact::NumericFormat::FP8_E4M3FN,{128,Config::ple_shard_rows}).data;
+        p.decode=PleWeights::Decode::Fp8;
+    }
     p.multiplier=view.tensor(b.ple.multiplier,artifact::NumericFormat::FP32,{1});
     p.conv=view.bf16(b.ple.conv,{4,8192});p.key=view.matrix(b.ple.key,8192,2048);p.value=view.matrix(b.ple.value,2048,2048);
     p.norm_key=view.stream_norm(b.ple.norm_key);p.norm_query=view.stream_norm(b.ple.norm_query);p.norm_conv=view.stream_norm(b.ple.norm_conv);

@@ -54,10 +54,11 @@ runtime::KvCapacityResolution resolve_capacity(const EngineOptions& options, std
 }
 
 LoadedModel::LoadedModel(LoadPlan&& load_plan,artifact::MaterializedArtifact&& materialized,
-                        ProjectionStorage storage)
-    :plan(std::move(load_plan)),image(std::move(materialized)){
+                        ProjectionStorage storage,std::optional<PleOverrideTable> ple_override_image)
+    :plan(std::move(load_plan)),image(std::move(materialized)),ple_override(std::move(ple_override_image)){
     if(plan.bindings.vision_on_host)host_vision=materialize_host_vision(image,*plan.bindings.vision);
-    for(int rank=0;rank<plan.bindings.ranks;++rank)views.push_back(model_view(plan.bindings,image,rank,storage));
+    for(int rank=0;rank<plan.bindings.ranks;++rank)views.push_back(model_view(plan.bindings,image,rank,storage,
+        ple_override?&ple_override->pointers(rank):nullptr));
 }
 std::string_view LoadedModel::resource(Handle handle)const{
     const auto bytes=image.host_bytes(handle);return {reinterpret_cast<const char*>(bytes.data()),bytes.size()};
@@ -89,6 +90,8 @@ struct StartupPlan {
     bool mtp,dflash;
     std::size_t sampler_bytes;
     std::array<std::size_t,4> persistent,workspace;
+    std::uint64_t mapped_host_bytes=0;
+    std::unique_ptr<PleOverridePlan> ple_override;
 
     DecoderMemory layout(const EngineOptions& options,int ranks,std::uint32_t capacity,bool host_estimate=false)const{
         auto geometry=plan_decoder_memory(ranks,capacity,options.prefill_chunk,mtp,
@@ -211,9 +214,16 @@ StartupPlan plan_startup(const EngineOptions& options,int ranks,int sm,artifact:
                 options.use_cuda_graph,options.qwen4_hcx_w16));
         workspace[rank]=DFlash::workspace_bytes(rank,options.prefill_chunk);
     }
+    std::unique_ptr<PleOverridePlan> ple_override;
+    if(!options.ple_table_path.empty())
+        ple_override=std::make_unique<PleOverridePlan>(plan_ple_override(options.ple_table_path,ranks));
     artifact::Binder binder(reader,ranks);
-    auto plan=bind_model(binder,mtp,storage,options.qwen4_mtp4_early_verify,options.qwen4_hcx_w16,options.enable_vision,options.vision_device,dflash,options.volta_fast_decode);
-    return {std::move(plan),storage,vision_max_tokens,vision_max_item_tokens,mtp,dflash,sampler_bytes,persistent,workspace};
+    auto plan=bind_model(binder,mtp,storage,options.qwen4_mtp4_early_verify,options.qwen4_hcx_w16,options.enable_vision,options.vision_device,dflash,options.volta_fast_decode,ple_override!=nullptr);
+    std::uint64_t mapped_host_bytes=0;
+    for(const auto& placement:plan.materialization.host_objects)
+        mapped_host_bytes+=artifact::object_bytes(reader.objects().at(placement.object.index));
+    if(ple_override)mapped_host_bytes+=ple_override->payload_bytes;
+    return {std::move(plan),storage,vision_max_tokens,vision_max_item_tokens,mtp,dflash,sampler_bytes,persistent,workspace,mapped_host_bytes,std::move(ple_override)};
 }
 }
 
@@ -229,6 +239,14 @@ LoadSummary estimate_memory(const EngineOptions& options){
         throw std::invalid_argument("Qwen4 packed RAM KV archive exceeds the configured host budget");
     LoadSummary summary;
     summary.tp=ranks;
+    summary.mapped_host_bytes=startup.mapped_host_bytes;
+    if(startup.ple_override){
+        summary.ple_table_path=options.ple_table_path.string();
+        const auto& identity=startup.ple_override->reader->identity();
+        summary.ple_table_model_id=identity.model_id;
+        summary.ple_table_weights_id=identity.weights_id;
+        summary.ple_table_bytes=startup.ple_override->payload_bytes;
+    }
     for(int rank=0;rank<ranks;++rank){
         auto& row=summary.devices[rank];
         row.device=options.devices.at(rank);
@@ -277,9 +295,28 @@ Registered construct(const EngineOptions& options,ExecutionContext& execution,ar
     artifact::LoadProgress progress{.callback=options.load_progress.callback};
     auto image=artifact::materialize(reader,plan.materialization,execution,progress.callback?&progress:nullptr);
     const auto stats=image.stats();
+    std::optional<PleOverrideTable> ple_table;
+    std::uint64_t ple_file_bytes=0,ple_retained_host_bytes=0,ple_tensor_count=0,ple_peak_staging_bytes=0;
+    double ple_upload_seconds=0;
+    if(startup.ple_override){
+        artifact::LoadProgress ple_progress;
+        if(options.load_progress.callback)
+            ple_progress.callback=[&](std::string_view,std::uint64_t done,std::uint64_t total){
+                options.load_progress.callback("ple_table",done,total);
+            };
+        auto ple_image=artifact::materialize(*startup.ple_override->reader,
+            startup.ple_override->materialization,execution,ple_progress.callback?&ple_progress:nullptr);
+        const auto ple_stats=ple_image.stats();
+        ple_file_bytes=ple_stats.file_bytes;
+        ple_retained_host_bytes=ple_stats.retained_host_bytes;
+        ple_tensor_count=ple_stats.tensor_count;
+        ple_peak_staging_bytes=ple_stats.peak_staging_bytes;
+        ple_upload_seconds=ple_stats.upload_seconds;
+        ple_table.emplace(startup.ple_override->handles,std::move(ple_image),execution.device_count);
+    }
     for(int rank=0;rank<execution.device_count;++rank)execution.dev[rank]->synchronize();
     auto resolution=resolve(available_runtime(false));
-    auto model=std::make_unique<LoadedModel>(std::move(plan),std::move(image),startup.storage);
+    auto model=std::make_unique<LoadedModel>(std::move(plan),std::move(image),startup.storage,std::move(ple_table));
     const auto generation=nlohmann::json::parse(model->resource(model->plan.bindings.generation_config));
     SamplingPreset preset{.temperature=generation.value("temperature",1.0F),.top_k=generation.value("top_k",20),.top_p=generation.value("top_p",.95F)};
     const auto* screen=std::getenv("NINFER_QWEN4_SCREEN");
@@ -297,9 +334,17 @@ Registered construct(const EngineOptions& options,ExecutionContext& execution,ar
     LoadSummary summary;summary.tp=options.tp;summary.pp=1;summary.target=Package::target_key;
     summary.model_id=reader.identity().model_id;summary.weights_id=reader.identity().weights_id;
     summary.effective_max_context=Config::native_context;
-    summary.upload_seconds=stats.upload_seconds;summary.artifact_bytes_read=stats.file_bytes;
-    summary.host_to_device_bytes=stats.h2d_bytes;summary.peak_staging_bytes=stats.peak_staging_bytes;
-    summary.tensor_count=stats.tensor_count;summary.resource_count=stats.resource_count;
+    summary.upload_seconds=stats.upload_seconds+ple_upload_seconds;summary.artifact_bytes_read=stats.file_bytes+ple_file_bytes;
+    summary.host_to_device_bytes=stats.h2d_bytes;summary.peak_staging_bytes=std::max(stats.peak_staging_bytes,ple_peak_staging_bytes);
+    summary.tensor_count=stats.tensor_count+ple_tensor_count;summary.resource_count=stats.resource_count;
+    summary.mapped_host_bytes=stats.retained_host_bytes+ple_retained_host_bytes;
+    if(startup.ple_override){
+        summary.ple_table_path=options.ple_table_path.string();
+        const auto& identity=startup.ple_override->reader->identity();
+        summary.ple_table_model_id=identity.model_id;
+        summary.ple_table_weights_id=identity.weights_id;
+        summary.ple_table_bytes=startup.ple_override->payload_bytes;
+    }
     for(int rank=0;rank<execution.device_count;++rank){
         execution.dev[rank]->synchronize();const auto [free,total]=free_memory(rank);auto& row=summary.devices[rank];
         row.device=execution.dev[rank]->device;row.weights_bytes=stats.per_device_capacity_bytes[rank];

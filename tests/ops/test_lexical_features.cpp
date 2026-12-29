@@ -2,7 +2,9 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -16,6 +18,28 @@ double fp8(unsigned code) {
     return code&128?-v:v;
 }
 double sigmoid(double x) { return 1./(1.+std::exp(-x)); }
+
+// Independent ggml IQ4_NL oracle: its own FP16 bit decode, its own value table
+// and its own unpacking of the 18-byte block (little-endian FP16 scale first,
+// then 16 nibble bytes; low nibbles map to values 0..15, high to 16..31).
+double fp16_value(unsigned bits) {
+    const double sign=(bits&0x8000u)?-1.:1.;
+    const int exponent=int((bits>>10)&31u), fraction=int(bits&1023u);
+    const double magnitude=exponent==0?std::ldexp(double(fraction),-24)
+        :std::ldexp(1.+double(fraction)/1024.,exponent-15);
+    return sign*magnitude;
+}
+double iq4_value(const unsigned char* row,int feature) {
+    static constexpr int values[16]={-127,-104,-83,-65,-49,-35,-22,-10,
+                                     1,13,25,38,53,69,89,113};
+    const int f=feature%128, within=f%32;
+    const unsigned char* block=row+(f/32)*18;
+    const unsigned bits=static_cast<unsigned>(block[0])|
+        (static_cast<unsigned>(block[1])<<8);
+    const unsigned char packed=block[2+(within&15)];
+    const int nibble=within<16?(packed&15):(packed>>4);
+    return double(values[nibble])*fp16_value(bits);
+}
 
 int lookup_case(int tokens) {
     // Exercise the actual mapped-host transport, including both signs, zeros,
@@ -63,6 +87,79 @@ int lookup_case(int tokens) {
         failures+=output.verify_guards("PLE gather output");
     }
     cuda_check(cudaGraphExecDestroy(exec),"PLE gather exec destroy");cuda_check(cudaGraphDestroy(graph),"PLE gather graph destroy");cuda_check(cudaStreamDestroy(stream),"PLE gather stream destroy");cuda_check(cudaFreeHost(host),"PLE table destroy");
+    return failures;
+}
+
+int iq4_case(int tokens) {
+    // Same mapped-host transport and I64 row addressing as lookup_case, but
+    // each row is four 18-byte ggml IQ4_NL blocks (72 bytes) whose little-endian
+    // FP16 block scales already carry the absolute scale. The packed code bytes
+    // visit all 256 byte values, and the curated scales exercise positive and
+    // negative normals, signed zero, subnormal boundaries and large finite
+    // values that still stay finite after FP16 output rounding.
+    constexpr int shard_rows=33, rows=128*shard_rows;
+    constexpr std::uint16_t scales[16]={
+        0x3c00,0x3e00,0xbc00,0xc000, // +1, +1.5, -1, -2
+        0x0000,0x8000,0x0001,0x03ff, // signed zero, smallest/largest subnormal
+        0x0400,0x8001,0x8400,0x6000, // smallest normal, negatives, +512
+        0xe000,0x3555,0x2e66,0x1234, // -512, arbitrary normal bit patterns
+    };
+    void* host=nullptr; void* mapped=nullptr;
+    cuda_check(cudaHostAlloc(&host,rows*72,cudaHostAllocMapped|cudaHostAllocPortable),"PLE IQ4 host table");
+    cuda_check(cudaHostGetDevicePointer(&mapped,host,0),"PLE IQ4 mapped table");
+    auto* bytes=static_cast<unsigned char*>(host);
+    for(int r=0;r<rows;++r)for(int block=0;block<4;++block){
+        const auto scale=scales[(r*4+block)%16];
+        auto* destination=bytes+(r*4+block)*18;
+        destination[0]=static_cast<unsigned char>(scale&255);
+        destination[1]=static_cast<unsigned char>(scale>>8);
+        for(int j=0;j<16;++j)
+            destination[2+j]=static_cast<unsigned char>(((r*4+block)*16+j)*17+13);
+    }
+    std::vector<std::int64_t> ids(tokens*16);
+    for(std::size_t i=0;i<ids.size();++i)ids[i]=(i*2311+4098)%rows;
+    auto dids=to_device(ids);
+    GuardedDeviceBuffer output(2048*tokens*2),fp16_output(2048*tokens*2);
+    std::vector<std::int64_t> pointers(128);
+    for(int shard=0;shard<128;++shard)
+        pointers[shard]=reinterpret_cast<std::int64_t>(mapped)+static_cast<std::int64_t>(shard)*shard_rows*72;
+    auto dptr=to_device(pointers);
+    Tensor table(dptr.p,DType::I64,{128}),tr(dids.p,DType::I64,{16,tokens}),
+        to(output.data(),DType::BF16,{2048,tokens}),
+        to16(fp16_output.data(),DType::FP16,{2048,tokens});
+    cuda_synchronize();cudaStream_t stream;cudaGraph_t graph;cudaGraphExec_t exec;
+    cuda_check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"PLE IQ4 stream");
+    cuda_check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal),"PLE IQ4 gather capture");
+    ops::lexical_embedding_iq4nl(table,shard_rows,tr,to,stream);
+    if(tokens==1)ops::lexical_embedding_iq4nl(table,shard_rows,tr,to16,stream);
+    cuda_check(cudaStreamEndCapture(stream,&graph),"PLE IQ4 gather end");
+    cuda_check(cudaGraphInstantiate(&exec,graph,0),"PLE IQ4 gather instantiate");
+    int failures=0;
+    for(int replay=0;replay<2;++replay){
+        if(replay){for(auto& id:ids)id=(id+17)%rows;dids.copy_from_host(ids.data(),ids.size()*8);}
+        cuda_synchronize();cuda_check(cudaGraphLaunch(exec,stream),"PLE IQ4 gather replay");cuda_synchronize(stream);
+        std::vector<double> expected(2048*tokens);
+        std::vector<std::uint16_t> exact(expected.size());
+        for(int t=0;t<tokens;++t)for(int d=0;d<2048;++d){
+            const auto index=std::size_t(t)*2048+d;
+            const auto* row=bytes+ids[t*16+d/128]*72;
+            expected[index]=iq4_value(row,d%128);
+            exact[index]=f32_to_bf16(static_cast<float>(expected[index]));
+        }
+        failures+=verify_pointwise("PLE IQ4_NL mapped lookup",from_device_bf16(to.data,expected.size()),expected,{1e-7,.004});
+        std::vector<std::uint16_t> actual(exact.size());output.copy_to_host(actual.data(),actual.size()*2);
+        failures+=verify_exact("PLE IQ4_NL decode words",actual,exact);
+        failures+=output.verify_guards("PLE IQ4_NL output");
+        if(tokens==1){
+            std::vector<std::uint16_t> exact16(expected.size()),actual16(expected.size());
+            for(std::size_t i=0;i<expected.size();++i)
+                exact16[i]=std::bit_cast<std::uint16_t>(static_cast<_Float16>(static_cast<float>(expected[i])));
+            fp16_output.copy_to_host(actual16.data(),actual16.size()*2);
+            failures+=verify_exact("PLE IQ4_NL FP16 decode words",actual16,exact16);
+            failures+=fp16_output.verify_guards("PLE IQ4_NL FP16 output");
+        }
+    }
+    cuda_check(cudaGraphExecDestroy(exec),"PLE IQ4 exec destroy");cuda_check(cudaGraphDestroy(graph),"PLE IQ4 graph destroy");cuda_check(cudaStreamDestroy(stream),"PLE IQ4 stream destroy");cuda_check(cudaFreeHost(host),"PLE IQ4 table destroy");
     return failures;
 }
 
@@ -157,7 +254,7 @@ int main() {
     if(cuda_unavailable())return 77;
     int failures=0;
     for(int tokens:{1,5,6,10,31,1024}){
-        failures+=lookup_case(tokens);failures+=gate_case(tokens);failures+=conv_case(tokens);
+        failures+=lookup_case(tokens);failures+=iq4_case(tokens);failures+=gate_case(tokens);failures+=conv_case(tokens);
     }
     std::cout<<(failures?"FAIL":"PASS")<<" PLE mapped lookup/FP64 gate/dilated conv/committed history/Graph\n";
     return failures?1:0;

@@ -2,15 +2,18 @@
 
 #include "artifact/materializer.h"
 #include "runtime/engine/request_memory.h"
+#include "targets/qwen4_35b_a3b/impl/ple_override.h"
 #include "targets/qwen4_35b_a3b/impl/program.h"
 
 namespace ninfer::targets::qwen4_35b_a3b {
 
 struct LoadedModel {
-    LoadedModel(LoadPlan&& plan,artifact::MaterializedArtifact&& image,ProjectionStorage storage);
+    LoadedModel(LoadPlan&& plan,artifact::MaterializedArtifact&& image,ProjectionStorage storage,
+                std::optional<PleOverrideTable> ple_override=std::nullopt);
     std::string_view resource(Handle handle)const;
     LoadPlan plan;
     artifact::MaterializedArtifact image;
+    std::optional<PleOverrideTable> ple_override;
     std::vector<ModelView> views;
     std::shared_ptr<const HostVisionWeights> host_vision;
 };

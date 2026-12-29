@@ -25,7 +25,9 @@ struct LayerWeights {
     GdnWeights gdn;
 };
 struct PleWeights {
+    enum class Decode { Fp8, Iq4Nl };
     std::array<void*,128> shards;
+    Decode decode=Decode::Fp8;
     Tensor multiplier,conv;
     std::array<Tensor,4> norm_key,norm_query,norm_conv;
     Weight key,value;
@@ -61,7 +63,10 @@ struct ModelView {
 
 // Views borrow one immutable materialized model. Every rank pointer/extent is
 // checked against its actual placement; no device allocation or repacking.
+// ple_override, when non-null, points at this rank's 128 mapped IQ4_NL shard
+// pointers from an independent override artifact and disables the FP8 table.
 ModelView model_view(const ModelBindings& binding,const artifact::MaterializedArtifact& image,int rank,
-                     ProjectionStorage storage=ProjectionStorage::Bf16);
+                     ProjectionStorage storage=ProjectionStorage::Bf16,
+                     const std::array<void*,128>* ple_override=nullptr);
 
 } // namespace ninfer::targets::qwen4_35b_a3b

@@ -143,6 +143,9 @@ struct EspProjection {
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
+    // Optional independent Qwen4 PLE override artifact (identity qwen4-35b-a3b/ple-iq4nl).
+    // Empty keeps the main artifact's original FP8 PLE table.
+    std::filesystem::path ple_table_path;
     int device = 0;
     // Tensor-parallel degree: 1, 2 or 4. Parallel execution requires `devices` to name exactly
     // tp distinct ids of the same compute capability. The 27B package supports TP2 Text/MTP,
@@ -667,6 +670,13 @@ struct LoadSummary {
     std::uint64_t peak_staging_bytes   = 0;
     std::size_t tensor_count           = 0;
     std::size_t resource_count         = 0;
+    // Bytes retained in mapped host memory (including the PLE table).
+    std::uint64_t mapped_host_bytes    = 0;
+    // Validated PLE override artifact; empty when the main artifact's table is used.
+    std::string ple_table_path;
+    std::string ple_table_model_id;
+    std::string ple_table_weights_id;
+    std::uint64_t ple_table_bytes      = 0;
 };
 
 } // namespace ninfer

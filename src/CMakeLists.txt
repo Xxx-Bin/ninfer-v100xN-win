@@ -116,6 +116,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/position.cu
   ops/launcher/ngram_hash.cu
   ops/launcher/lexical_features.cu
+  ops/launcher/lexical_features_iq4nl.cu
   ops/launcher/grouped_sparse_index.cu
   ops/launcher/grouped_key_cache.cu
   ops/launcher/gated_residual.cu
@@ -510,6 +511,7 @@ add_library(ninfer_engine STATIC
   targets/registry.cpp
   targets/qwen4_35b_a3b/impl/model.cpp
   targets/qwen4_35b_a3b/impl/model_view.cpp
+  targets/qwen4_35b_a3b/impl/ple_override.cpp
   targets/qwen4_35b_a3b/impl/vision.cpp
   targets/qwen4_35b_a3b/impl/host_vision.cpp
   targets/qwen4_35b_a3b/impl/protocol.cpp

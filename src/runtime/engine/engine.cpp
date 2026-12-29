@@ -254,6 +254,9 @@ Engine::Engine(EngineOptions options, const ModelMemory& model) {
 
 ModelMemory Engine::retain_model_in_memory(const LoadProgress& progress) const {
     if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    if (!impl_->options.ple_table_path.empty()) {
+        throw std::logic_error("model retention is unavailable with a PLE table override");
+    }
     artifact::Reader reader(impl_->options.artifact_path);
     if (reader.identity().model_id != impl_->load.model_id ||
         reader.identity().weights_id != impl_->load.weights_id) {

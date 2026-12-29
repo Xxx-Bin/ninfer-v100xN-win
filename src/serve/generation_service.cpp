@@ -262,6 +262,7 @@ private:
 EngineOptions make_engine_options(const ServeOptions& options) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options.artifact_path;
+    engine_options.ple_table_path           = options.ple_table_path;
     engine_options.device                   = options.device;
     engine_options.tp                       = options.tp;
     engine_options.pp                       = options.pp;
@@ -416,6 +417,10 @@ ninfer::MediaCacheSummary GenerationService::media_cache_summary() const {
 }
 
 void GenerationService::offload_to_memory() {
+    if (!options_.ple_table_path.empty()) {
+        residency_error(409, "ple_table_override",
+                        "model offload is unavailable when --ple-table overrides the PLE table");
+    }
     ninfer::RuntimeStats previous;
     {
         std::lock_guard lock(request_capacity_->mutex);
@@ -450,6 +455,10 @@ void GenerationService::offload_to_memory() {
 }
 
 void GenerationService::load_from_memory() {
+    if (!options_.ple_table_path.empty()) {
+        residency_error(409, "ple_table_override",
+                        "model load is unavailable when --ple-table overrides the PLE table");
+    }
     {
         std::lock_guard lock(request_capacity_->mutex);
         if (residency_.state == "gpu") { return; }

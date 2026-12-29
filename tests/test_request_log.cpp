@@ -42,6 +42,12 @@ int main() {
     } catch (const std::invalid_argument&) { protected_artifact_rejected = true; }
     failures += check(protected_artifact_rejected,
                       "request log accepted the model artifact as its output path");
+    bool protected_ple_rejected = false;
+    try {
+        JsonlRequestLog unsafe("same-ple.ninfer", "main.ninfer", "same-ple.ninfer");
+    } catch (const std::invalid_argument&) { protected_ple_rejected = true; }
+    failures += check(protected_ple_rejected,
+                      "request log accepted the PLE override table as its output path");
 
     ServeOptions options;
     options.artifact_path                  = "/models/qwen3_6_27b.ninfer";
@@ -165,6 +171,26 @@ int main() {
                           "tp 1 primary device disagrees with the device list");
     }
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
+    failures += check(server.at("artifact").at("ple_table").is_null(),
+                      "absent PLE override must be recorded as null");
+    {
+        ninfer::LoadSummary override_load = load;
+        override_load.ple_table_path       = "F:/models/ple.ninfer";
+        override_load.ple_table_model_id   = "qwen4-35b-a3b";
+        override_load.ple_table_weights_id = "ple-iq4nl";
+        override_load.ple_table_bytes      = 11520258048ULL;
+        override_load.mapped_host_bytes    = 11520258048ULL;
+        const Json record = Json::parse(format_server_start_json(
+            "override", 1002, options, sampling_defaults, "qwen4", override_load, memory,
+            environment, std::uint64_t{123456}));
+        const auto& ple = record.at("artifact").at("ple_table");
+        failures += check(ple.at("path") == "F:/models/ple.ninfer" &&
+                              ple.at("model_id") == "qwen4-35b-a3b" &&
+                              ple.at("weights_id") == "ple-iq4nl" &&
+                              ple.at("bytes") == 11520258048ULL &&
+                              record.at("artifact").at("mapped_host_bytes") == 11520258048ULL,
+                          "PLE override metadata missing from server log");
+    }
     // Rotary regime. `effective_max_context` and `yarn_mscale` come from the constructed
     // program, the other three echo the server's own options; docs/serving.md promises all five, so
     // a dropped key is a documentation defect as much as a logging one.

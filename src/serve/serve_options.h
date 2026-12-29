@@ -69,6 +69,7 @@ struct ServeOptions {
     bool qwen4_mtp4_long_context = false;
     std::string esp_vectors_path;
     std::optional<float> esp_strength;
+    std::string ple_table_path;
     SpeculativeOptions speculative;
     VisionDevice vision_device = VisionDevice::Gpu;
     bool enable_vision      = false;

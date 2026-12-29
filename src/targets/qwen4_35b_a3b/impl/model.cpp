@@ -250,7 +250,8 @@ VisionBindings bind_vision(Binding& binding,VisionDevice device,bool parallel) {
 } // namespace
 
 LoadPlan bind_model(artifact::Binder& binder,bool mtp,ProjectionStorage storage,bool early_verify,
-                    bool hcx_w16,bool vision,VisionDevice vision_device,bool dflash,bool fast_decode){
+                    bool hcx_w16,bool vision,VisionDevice vision_device,bool dflash,bool fast_decode,
+                    bool ple_override){
     const int ranks=binder.device_count();
     if(ranks!=1 && ranks!=2 && ranks!=4)throw std::invalid_argument("Qwen4 requires one, two or four compute ranks");
     const bool packed=storage!=ProjectionStorage::Bf16;
@@ -321,8 +322,9 @@ LoadPlan bind_model(artifact::Binder& binder,bool mtp,ProjectionStorage storage,
     }
     const std::string prefix="model.language_model.layers.1.ple";
     auto& ple=model.ple;
+    const auto ple_placement=ple_override?TensorPlacement::ValidateOnly:TensorPlacement::MappedHost;
     for(int shard=0;shard<128;++shard)
-        ple.shards[shard]=bind.tensor(native(prefix+".ple_embedding.ngram_embedding.shard_"+std::to_string(shard)+".weight"),NumericFormat::FP8_E4M3FN,{1250028,128},TensorPlacement::MappedHost);
+        ple.shards[shard]=bind.tensor(native(prefix+".ple_embedding.ngram_embedding.shard_"+std::to_string(shard)+".weight"),NumericFormat::FP8_E4M3FN,{1250028,128},ple_placement);
     ple.multiplier=bind.tensor(native(prefix+".ple_embedding.ngram_embedding.weight_scale"),NumericFormat::FP32,{1});
     ple.hash_multipliers=bind.tensor(native(prefix+".ple_embedding.layer_multipliers"),NumericFormat::I64,{3},TensorPlacement::Host);
     ple.hash_offsets=bind.tensor(native(prefix+".ple_embedding.ngram_heads_offsets"),NumericFormat::I64,{16},TensorPlacement::Host);

@@ -1492,7 +1492,10 @@ public:
         auto rows=workspace.alloc(DType::I64,{16,tokens});
         auto ids=matrix(b.ids,tokens,1);
         ops::ngram_hash_rows(ids,b.history,w.hash,248044,rows,stream);
-        ops::lexical_embedding(b.pointers,Config::ple_shard_rows,w.multiplier,rows,embedding,stream);
+        if(w.decode==PleWeights::Decode::Iq4Nl)
+            ops::lexical_embedding_iq4nl(b.pointers,Config::ple_shard_rows,rows,embedding,stream);
+        else
+            ops::lexical_embedding(b.pointers,Config::ple_shard_rows,w.multiplier,rows,embedding,stream);
     }
     void fork_ple(int tokens){
         std::array<Tensor,4> keys,parts;

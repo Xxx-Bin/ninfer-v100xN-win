@@ -27,6 +27,9 @@ void validate_options(const EngineOptions& options) {
     if (options.artifact_path.extension() != ".ninfer") {
         throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
     }
+    if (!options.ple_table_path.empty() && options.ple_table_path.extension() != ".ninfer") {
+        throw std::invalid_argument("PLE table override accepts only .ninfer artifacts");
+    }
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
@@ -254,6 +257,7 @@ ConstructedTarget construct_registered(const EngineOptions& options, ExecutionCo
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.tensor_count         = stats.tensor_count;
     summary.resource_count       = stats.resource_count;
+    summary.mapped_host_bytes    = stats.retained_host_bytes;
     return ConstructedTarget{.active            = ActiveTarget(std::move(instance)),
                              .load              = std::move(summary),
                              .sampling_defaults = sampling_defaults};
@@ -307,6 +311,8 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
     artifact::Reader reader = image ? artifact::Reader(std::move(image))
                                    : artifact::Reader(options.artifact_path);
     const auto& identity = reader.identity();
+    if (!options.ple_table_path.empty() && identity.model_id != qwen4_35b_a3b::Package::model_id)
+        throw std::invalid_argument("PLE table override requires a registered Qwen4 artifact");
     if(options.speculative.selection_policy!=DraftSelectionPolicy::Fixed && identity.model_id!=qwen4_35b_a3b::Package::model_id)
         throw std::invalid_argument("adaptive MTP4/DFlash2 selection is only qualified for the Qwen4 trial");
     if ((options.qwen4_hcx_w16 || options.qwen4_df2_row_prefill || options.qwen4_df2_long_context) && identity.model_id != qwen4_35b_a3b::Package::model_id) {

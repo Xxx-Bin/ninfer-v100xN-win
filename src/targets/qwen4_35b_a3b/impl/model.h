@@ -188,6 +188,7 @@ struct LoadPlan { ModelBindings bindings; artifact::MaterializationPlan material
 // consumes no device memory.
 LoadPlan bind_model(artifact::Binder& binder,bool mtp,ProjectionStorage storage=ProjectionStorage::Bf16,
                     bool early_verify=false,bool hcx_w16=false,bool vision=false,
-                    VisionDevice vision_device=VisionDevice::Gpu,bool dflash=false,bool fast_decode=false);
+                    VisionDevice vision_device=VisionDevice::Gpu,bool dflash=false,bool fast_decode=false,
+                    bool ple_override=false);
 
 } // namespace ninfer::targets::qwen4_35b_a3b

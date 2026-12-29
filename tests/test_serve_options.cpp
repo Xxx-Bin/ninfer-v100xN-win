@@ -117,6 +117,15 @@ int main() {
                       "Responses store defaults mismatch");
     failures += check(!defaults.model_id_override.has_value(),
                       "model id override is unexpectedly configured by default");
+    failures += check(defaults.ple_table_path.empty(),
+                      "PLE table override is unexpectedly configured by default");
+    const auto ple = parse({"ninfer-serve", "model.ninfer", "--ple-table", "F:/models/ple.ninfer"});
+    failures += check(ple.ple_table_path == "F:/models/ple.ninfer",
+                      "PLE table override path did not parse");
+    bool bad_ple = false;
+    try { (void)parse({"ninfer-serve", "model.ninfer", "--ple-table", ""}); }
+    catch (const std::invalid_argument&) { bad_ple = true; }
+    failures += check(bad_ple, "empty PLE table override was accepted");
     failures += check(
         !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
             !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&

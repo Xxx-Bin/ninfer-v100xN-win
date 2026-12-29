@@ -124,6 +124,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] [--mtp-adaptive] "
            "[--draft-selection fixed|acceptance|throughput|phase|phase-probe] [--draft-selection-interval N] "
            "[--ram-kv-window auto|N] [--ram-kv-ratio R] [--ram-kv-budget-bytes N] "
+           "[--ple-table FILE] "
            "[--default-max-tokens N] [--max-output-tokens N] "
            "[--vision] [--vision-device gpu|gpu-tp4|cpu] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--vision-api-base-url URL --vision-api-model ID [--vision-api-key KEY]] "
@@ -143,6 +144,7 @@ std::string serve_usage_text(const char* argv0) {
            "       --qwen4-mtp4-long-context  Experimental Qwen4 TP2/TP4 long-context MTP3/4. Requires W16 and early verification. Outputs may differ.\n"
            "       --qwen4-mtp4-early-verify enables experimental early verification and proposal reranking for Qwen4 N8/K16 TP2/TP4 MTP3/4 with short dense attention and --lm-head-draft. Greedy prompts up to 2051 tokens are eligible.\n"
            "       --esp-vectors FILE [--esp-strength F]: experimental QUASAR v3 TP2/TP4 Text residual projection (default off, strength 0.25 with FILE; range (0,1]).\n"
+           "       --ple-table FILE: replaces the Qwen4 artifact's FP8 PLE table with a validated qwen4-35b-a3b/ple-iq4nl override; offload/load requests are rejected.\n"
            "       --mtp-adaptive: adapt each MTP request's draft length within --draft-tokens\n"
            "       --draft-selection: fixed keeps the selected backend; acceptance/throughput switch Qwen4 TP4 text between native MTP4 and DFlash2-7. Requires --spec dflash --draft-tokens 7. Indexed long-MTP C1 supports phase (MTP then DF2) and phase-probe (also sample DF2 during reasoning).\n"
            "       --draft-selection-interval: positive committed-token decision interval (default 512); ordinary MTP retains draft lengths 1..5\n"
@@ -297,6 +299,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             const float strength = parse_float_in(require_value("--esp-strength"), "esp-strength", 0, 1);
             if (strength == 0) { throw std::invalid_argument("--esp-strength must be in (0,1]"); }
             options.esp_strength = strength;
+        } else if (arg == "--ple-table") {
+            options.ple_table_path = require_value("--ple-table");
+            if (options.ple_table_path.empty()) {
+                throw std::invalid_argument("--ple-table requires a non-empty file path");
+            }
         } else if (arg == "--ram-kv-window") {
             const char* value = require_value("--ram-kv-window");
             ram_kv_auto = std::string_view(value) == "auto";

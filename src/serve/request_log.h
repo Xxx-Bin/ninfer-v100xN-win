@@ -134,7 +134,8 @@ ServerLogEnvironment query_server_log_environment(int device);
 class JsonlRequestLog {
 public:
     explicit JsonlRequestLog(const std::string& path,
-                             const std::string& protected_artifact_path = {});
+                             const std::string& protected_artifact_path = {},
+                             const std::string& protected_ple_table_path = {});
 
     JsonlRequestLog(const JsonlRequestLog&)            = delete;
     JsonlRequestLog& operator=(const JsonlRequestLog&) = delete;

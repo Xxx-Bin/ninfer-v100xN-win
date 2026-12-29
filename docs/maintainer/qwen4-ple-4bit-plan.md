@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B 4-bit PLE 独立加载计划
 
-状态：计划稿（待实施）
+状态：已实现（T1–T6 完成；提取实测通过；全部改动 TU 本地 MSVC/nvcc 编译通过；待 CI 构建与 GPU/服务实测）
 日期：2026-12-30
 目标运行环境：Windows x64，2× Tesla V100-SXM2 16 GB（sm_70），CUDA 12.8，NInfer v0.4.2
 当前服务：`F:/models/ninfer/model-bf16-fc32-index-mtp1208.ninfer`，TP2，200K RAM-KV，CPU Vision，qwen4-35b-a3b / `nvfp4-w8g128-n8k16-w13k32-mtp-w2k4-hcx-w16-draft-fc32`
@@ -94,21 +94,30 @@ PLE 表组成（当前 artifact 实测）：
 
 解码规则（实现前必须与 ggml IQ4_NL 参考实现对齐并写测试）：
 
-- 每行 128 维 = 4 个连续 block，每 block 18 B：16 B 4-bit 码 + 2 B little-endian FP16 scale。
-- 每 block 32 值，nibble 低/高顺序按 ggml；16 级量化值查表（`kvalues_iq4nl`）乘以 block scale。
+- 每行 128 维 = 4 个连续 block，每 block 18 B = **2 B little-endian FP16 scale 在前 + 16 B 4-bit 码在后**（与 GGML `block_iq4_nl { ggml_half d; uint8_t qs[16]; }` 一致；已从本地 GGUF 首行字节核对）。
+- 每 block 32 值：对 `j=0..15`，低 nibble `qs[j]&0xF` 解出 block 内第 `j` 个值，高 nibble `qs[j]>>4` 解出第 `j+16` 个值，查 16 级表 `kvalues_iq4nl = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}`，再乘 FP16 scale。
 - 每 token 仍只读 16 行（16 个 n-gram hash head），每行 4 块，解码成本可忽略。
+- override 表的 block scale 已是绝对 scale，不乘主 artifact 的 `weight_scale`（原有 FP8 `multiplier`）。
 - V100 无硬件 FP8/FP4 指令，解码为软件整数/浮点运算，和当前 `decode_fp8` 同一路径，无算力障碍。
 
 代码改动：
 
 | 文件 | 改动 |
 |---|---|
-| `src/ops/launcher/lexical_features.cu` | 新增 IQ4_NL `gather_ple4`（或 `lexical_embedding_compact`）：`shard_rows=1250028`，行跨步 72 B，每行 4 block，输出仍 128 值/行写入 2048 宽 embedding × `multiplier`（override 表无 multiplier 时取 1） |
-| `include/ninfer/ops/lexical_features.h` | 声明新入口 |
-| `src/targets/qwen4_35b_a3b/impl/model.cpp` | 新增 override PLE 绑定函数（128 对象 `U8 {1250028,72}`，`MappedHost`）；主模型 PLE 绑定在 override 时改 `ValidateOnly` |
-| `src/targets/qwen4_35b_a3b/impl/model_view.cpp` / `.h` | `PleWeights.shards` 指向 override 指针；按行跨步/模式选择 FP8 或 IQ4_NL 解码 |
-| `src/targets/qwen4_35b_a3b/impl/text_decoder.cpp` | PLE gather 调用切换为 IQ4_NL 版本（`ple_embedding`） |
-| `tests/ops/test_lexical_features.cpp` | 增加 IQ4_NL 解码测试向量（与 ggml 解包逐值对比） |
+| `src/ops/launcher/lexical_features_iq4nl.cu` | 新增独立 TU 与 `lexical_embedding_iq4nl`：`shard_rows=1250028`，行跨步 72 B，每行 4 block，输出仍 128 值/行写入 2048 宽 embedding；block scale 为绝对 scale（implicit multiplier 1） |
+| `include/ninfer/ops/lexical_features.h` | 声明 `lexical_embedding_iq4nl` 与 ggml 布局契约 |
+| `include/ninfer/types.h` | `EngineOptions::ple_table_path`；`LoadSummary` 追加 `mapped_host_bytes` 与 `ple_table_*` 字段（仅追加） |
+| `src/targets/qwen4_35b_a3b/impl/ple_override.{h,cpp}` | 新文件：独立 override Reader 校验（identity `qwen4-35b-a3b/ple-iq4nl`、恰好 128 个 `U8 [1250028,72]`、`contiguous-le-v1`）、Binder/materialize 计划、每 rank mapped-host 指针表 |
+| `src/targets/qwen4_35b_a3b/impl/model.cpp` / `.h` | `bind_model` 追加默认参数 `ple_override=false`；主 PLE shard 在 override 时改为 `ValidateOnly`，不 materialize/不 pin |
+| `src/targets/qwen4_35b_a3b/impl/model_view.cpp` / `.h` | `PleWeights` 追加 `Decode::{Fp8,Iq4Nl}`（默认 Fp8）；`model_view` 追加默认参数 `ple_override=nullptr`，override 时 shard 指针来自 override 表 |
+| `src/targets/qwen4_35b_a3b/impl/text_decoder.cpp` | `ple_embedding` 按 `PleWeights::decode` 分发 FP8 / IQ4_NL |
+| `src/targets/qwen4_35b_a3b/package.cpp` / `.h` | `StartupPlan` 持有 override 计划；`construct` 第二次 materialize（进度 phase `ple_table`）并复核 `LoadSummary` 字节数/路径/identity；`LoadedModel` 持有 override image 与指针表 |
+| `src/CMakeLists.txt` | 追加 `lexical_features_iq4nl.cu` 与 `ple_override.cpp` 两个源文件 |
+| `src/serve/serve_options.{h,cpp}` / `generation_service.cpp` / `http_server.cpp` / `request_log.{h,cpp}` / `apps/serve/main.cpp` | `--ple-table` 解析与 help、选项传递、offload/load 返回 409 `ple_table_override`、server_start 记录 `artifact.ple_table` 与 `artifact.mapped_host_bytes`、启动日志 capacity 行输出 `mapped=` |
+| `src/targets/registry.cpp` | 校验 override 扩展名为 `.ninfer` 且仅允许已注册 Qwen4 artifact；`LoadSummary::mapped_host_bytes` 统一赋值 |
+| `src/runtime/engine/engine.cpp` | override 时 `retain_model_in_memory` 明确拒绝 |
+| `tests/test_serve_options.cpp` / `tests/test_request_log.cpp` | `--ple-table` 解析/空值拒绝、日志路径保护、`ple_table` 与 mapped 字段校验 |
+| `tests/ops/test_lexical_features.cpp` | 增加 IQ4_NL mapped-host/CUDA Graph 测试：独立 FP16 解码、nibble/block 顺序、16 组 scale（含负值/次正规/±0/大值）、256 个字节值、BF16 逐字与 FP16 逐字对比 |
 
 约定：`PleWeights` 增加解码模式字段（`Fp8` / `Iq4Nl`），避免运行期按文件猜测。
 
@@ -137,14 +146,24 @@ CLI 与选项：
    - Engine `estimate_memory` / `plan_startup` 的权重统计不含主 PLE，改为按 override 表字节计。
    - `infer-serve` 启动日志的内存行应显示新的 mapped 值。
 
+### 3.4 上游合并兼容性
+
+为满足上游更新仍可正常合并（`track-upstream.yml` 自动 merge + 编译门禁）：
+
+- 主 artifact、容器格式、现有 FP8 PLE 路径与原有算子保持不变；override 为默认关闭的新路径。
+- 新逻辑集中在 `src/targets/qwen4_35b_a3b/impl/ple_override.{h,cpp}` 与 `src/ops/launcher/lexical_features_iq4nl.cu`，不改写上游既有函数控制流。
+- `bind_model`、`model_view`、`JsonlRequestLog` 的新参数均带默认值，既有调用点不变；`PleWeights` 只追加解码模式字段并保留 FP8 默认值。
+- 共享文件只做追加式小 hunk：`EngineOptions::ple_table_path`、`LoadSummary` 的 mapped/override 字段、`--ple-table` 解析、request log 字段、override 下 offload/load 拒绝；不重排、不改名上游代码。
+- 上游合并若在 `types.h` / `serve_options.cpp` / `request_log.cpp` 相邻位置冲突，冲突只限上述小 hunk；合并后由 `build-windows.yml` 编译和 host smoke 门禁验证。
+
 ## 4. 实现任务清单
 
-- [ ] T1 写并运行 `tools/convert/qwen4_35b_a3b/extract_ple_iq4nl.py`，生成 `qwen4_35b_a3b.ple-iq4nl.ninfer`，校验 128 对象/总字节/抽样行。
-- [ ] T2 写 IQ4_NL 解码参考（Python 或 C++ host）与 GPU kernel 单元测试向量。
-- [ ] T3 改 `lexical_features.cu` 及头文件，增加 IQ4_NL 路径；FP8 路径保持不变。
-- [ ] T4 改 Qwen4 `model.cpp` / `model_view` / `text_decoder.cpp`：override 绑定、原 PLE `ValidateOnly`、解码模式切换。
-- [ ] T5 加 `--ple-table` 选项 + 第二个 Reader/Binder/materialize + 校验 + request log + offload 拒绝逻辑。
-- [ ] T6 更新测试：`test_lexical_features.cpp` 新路径；如需 CI 编出测试 exe，改 `.github/workflows/build-windows.yml` 的构建目标/artifact 上传（否则只靠服务端 A/B 验证）。
+- [x] T1 写并运行 `tools/convert/qwen4_35b_a3b/extract_ple_iq4nl.py`，生成 `qwen4_35b_a3b.ple-iq4nl.ninfer`。实测输出 11,520,307,040 B（128 对象 payload 11,520,258,048 B + 127×160 B 256B 对齐填充，payload_offset 28672）；128 对象/总字节/640 抽样行/3 个整 shard SHA256/GGUF 解码 sanity 全部通过。
+- [x] T2 写 IQ4_NL 解码参考（C++ host oracle in `test_lexical_features.cpp`）与 GPU kernel 测试向量。
+- [x] T3 新增独立 `lexical_features_iq4nl.cu` 并声明入口；FP8 路径保持不变。
+- [x] T4 改 Qwen4 `model.cpp` / `model_view` / `text_decoder.cpp`：override 绑定、原 PLE `ValidateOnly`、解码模式切换。
+- [x] T5 加 `--ple-table` 选项 + 第二个 Reader/Binder/materialize + 校验 + request log + offload/load 拒绝逻辑。
+- [x] T6 更新测试：`test_lexical_features.cpp`、`test_serve_options.cpp`、`test_request_log.cpp`；未改 CI workflow（不新增 artifact 上传目标）。
 - [ ] T7 提交分支并触发 CI：`gh workflow run build-windows.yml -f tag=<...> -f prefix=test- -f publish=false`，等待 `windows-x64-cuda12.8-sm70-media` artifact。
 - [ ] T8 下载 artifact，停旧服务，部署新 `infer-serve.exe`，带 `--ple-table F:/models/ninfer/qwen4_35b_a3b.ple-iq4nl.ninfer` 启动。
 - [ ] T9 验证内存与推理：记录新进程 Private/WS/commit/GPU 与映射值；跑固定 prompt A/B 与 NLL/PPL 小样本。
@@ -175,6 +194,12 @@ CLI 与选项：
 - 不带 `--ple-table`：启动与输出与当前一致（回归）。
 - `--ple-table` 指向缺失/损坏/identity 不符文件：启动失败并给出明确错误，不静默回退。
 - override 模式下 offload/load 请求：明确报错，不产生半加载状态。
+
+### 5.4 当前验证记录（2026-12-30，实现完成时）
+
+- 提取：`python -m tools.convert.qwen4_35b_a3b.extract_ple_iq4nl` 用时 110.5 s；输出 11,520,307,040 B；identity `qwen4-35b-a3b/ple-iq4nl`；128 个 `U8 [1250028,72]` 对象、对象字节和 11,520,258,048 B；每对象 256B 对齐（偏移步长 90,002,176 B，共 20,320 B 填充）；640 抽样行逐字节一致；shard 0/63/127 整 shard SHA256 与源一致；首/末行 IQ4_NL 解码 128 值均有限。独立复检另核对 shard 1/64/126 SHA256 与 768 行。
+- 编译：本机 `build-win` 树（MSVC 14.38 + CUDA 12.8，sm_70）对所有改动/新增 TU 单文件编译通过：`lexical_features.cu`、`lexical_features_iq4nl.cu`、`model.cpp`、`model_view.cpp`、`ple_override.cpp`、`package.cpp`、`registry.cpp`、`text_decoder.cpp`、`engine.cpp`、`serve_options.cpp`、`request_log.cpp`、`generation_service.cpp`、`http_server.cpp`、`apps/serve/main.cpp`、`test_lexical_features.cpp`、`test_serve_options.cpp`、`test_request_log.cpp`。
+- 未完成：本机 `build-win` 树落后于当前源码约 246 个 TU，完整重链接耗时且 20 GiB GPU 正被运行中的 `infer-serve.exe` 占用，故未在本机运行 GPU 单测/服务 A/B；待 CI（T7）产物后执行 T8–T9。
 
 ## 6. 风险与应对
 

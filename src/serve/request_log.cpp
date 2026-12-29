@@ -463,6 +463,13 @@ std::string format_server_start_json(
 
     Json artifact_size = nullptr;
     if (artifact_size_bytes.has_value()) { artifact_size = *artifact_size_bytes; }
+    Json ple_table = nullptr;
+    if (!load.ple_table_path.empty()) {
+        ple_table = Json{{"path", load.ple_table_path},
+                         {"model_id", load.ple_table_model_id},
+                         {"weights_id", load.ple_table_weights_id},
+                         {"bytes", load.ple_table_bytes}};
+    }
 
     record["server"]   = Json{{"host", options.host},
                               {"port", options.port},
@@ -483,6 +490,8 @@ std::string format_server_start_json(
                               {"target", load.target},
                               {"weights_id", load.weights_id},
                               {"bytes_read", load.artifact_bytes_read},
+                              {"mapped_host_bytes", load.mapped_host_bytes},
+                              {"ple_table", std::move(ple_table)},
                               {"host_to_device_bytes", load.host_to_device_bytes},
                               {"peak_staging_bytes", load.peak_staging_bytes},
                               {"tensor_count", load.tensor_count},
@@ -692,12 +701,15 @@ ServerLogEnvironment query_server_log_environment(int device) {
 }
 
 JsonlRequestLog::JsonlRequestLog(const std::string& path,
-                                 const std::string& protected_artifact_path)
+                                 const std::string& protected_artifact_path,
+                                 const std::string& protected_ple_table_path)
     : path_(path) {
     if (path_.empty()) { return; }
-    if (!protected_artifact_path.empty() &&
-        normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) {
-        throw std::invalid_argument("request JSONL log must not overwrite the model artifact");
+    if ((!protected_artifact_path.empty() &&
+         normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) ||
+        (!protected_ple_table_path.empty() &&
+         normalized_absolute_path(path_) == normalized_absolute_path(protected_ple_table_path))) {
+        throw std::invalid_argument("request JSONL log must not overwrite the model artifact or PLE table");
     }
     server_instance_id_ = new_server_instance_id();
     output_.open(path_, std::ios::out | std::ios::app);
